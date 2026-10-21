@@ -135,6 +135,8 @@ static const struct {
         "GPU time for the expert gate scoring and top-6 selection.", "device"},
     [DS4_PSTEP_DEV_SHARED]        = {"dev_shared", "Shared expert (GPU)",
         "GPU time for the always-on dense expert's matmuls.", "device"},
+    [DS4_PSTEP_DEV_MOE]           = {"dev_moe", "Routed MoE kernels (GPU)",
+        "Device time the routed-MoE call itself occupies: every kernel of the six experts, measured with an event pair around the call rather than inferred from launch time. This is the time a better overlap with the expert uploads could hide.", "device"},
     [DS4_PSTEP_DEV_MOE_GATE_UP]   = {"dev_moe_gate_up", "Routed gate+up (GPU)",
         "GPU time for the gate and up projections of the 6 selected experts.", "device"},
     [DS4_PSTEP_DEV_MOE_DOWN]      = {"dev_moe_down", "Routed down (GPU)",

@@ -62,9 +62,15 @@ different engine.
 
 ```
 ./ds4 -m ds4flash.gguf -c 96000 -t 8 --prefill-chunk 1024 --gpu-devices 0,1 \
-    --ssd-streaming --expert-arena 58GB --expert-arena-preload 58GB \
+    --ssd-streaming --expert-arena 52GB --expert-arena-preload 52GB \
     --nothink --tui
 ```
+
+52 GiB, not the 58 GiB the box could pin: this machine has 62 GiB of RAM and
+the mmap'd model wants its share too. At 58 GiB pinned the kernel has nothing
+left, swaps, and a token that costs ~100 ms costs ~1000 ms — the measurement
+then describes the swap, not the engine. 52 GiB leaves ~10 GiB of page cache
+and swap unused at 96k context.
 
 Two properties must hold on such a run, and a test that shows either failing is
 a bug report, not a slow run:
@@ -75,6 +81,6 @@ a bug report, not a slow run:
 2. **Nothing is fetched from the SSD afterwards** for an expert the arena holds:
    arena hits do all the work, misses are zero once the preload is done.
 
-`--expert-arena` is GiB (58GB means 58 GiB). The engine may reserve less than
+`--expert-arena` is GiB (52GB means 52 GiB). The engine may reserve less than
 requested when the box cannot pin it all; the requirement is that the preload
 fills whatever it did reserve.

@@ -96,6 +96,81 @@ void ds4_tl_carve(ds4_tl *tl, int dst, int src) {
     d->n = n;
 }
 
+/* Clipped append: every builder below can hand a span that runs past the wall
+ * or past the lane's capacity, and nothing else may. */
+static void lane_push(ds4_tl_lane *l, uint32_t t0_us, uint32_t t1_us) {
+    if (l->n >= DS4_TL_MAX || t1_us <= t0_us) return;
+    l->span[l->n].t0_us = t0_us;
+    l->span[l->n].t1_us = t1_us;
+    l->n++;
+}
+
+void ds4_tl_lane_clear(ds4_tl_lane *l) {
+    if (l) l->n = 0;
+}
+
+void ds4_tl_lane_not(ds4_tl_lane *out, const ds4_tl_lane *in, uint32_t wall_us) {
+    if (!out) return;
+    out->n = 0;
+    if (!in || !wall_us) return;
+    uint32_t cur = 0;
+    for (int i = 0; i < in->n && cur < wall_us; i++) {
+        if (in->span[i].t0_us > cur) {
+            lane_push(out, cur, in->span[i].t0_us < wall_us
+                                 ? in->span[i].t0_us : wall_us);
+        }
+        if (in->span[i].t1_us > cur) cur = in->span[i].t1_us;
+    }
+    if (cur < wall_us) lane_push(out, cur, wall_us);
+}
+
+void ds4_tl_lane_and(ds4_tl_lane *out, const ds4_tl_lane *a,
+                     const ds4_tl_lane *b) {
+    if (!out) return;
+    out->n = 0;
+    if (!a || !b) return;
+    int i = 0, j = 0;
+    while (i < a->n && j < b->n) {
+        const uint32_t lo = a->span[i].t0_us > b->span[j].t0_us
+                          ? a->span[i].t0_us : b->span[j].t0_us;
+        const uint32_t hi = a->span[i].t1_us < b->span[j].t1_us
+                          ? a->span[i].t1_us : b->span[j].t1_us;
+        lane_push(out, lo, hi);
+        if (a->span[i].t1_us < b->span[j].t1_us) i++;
+        else j++;
+    }
+}
+
+void ds4_tl_lane_sub(ds4_tl_lane *out, const ds4_tl_lane *a,
+                     const ds4_tl_lane *b) {
+    if (!out) return;
+    out->n = 0;
+    if (!a) return;
+    if (!b) { *out = *a; return; }
+    int j = 0;
+    for (int i = 0; i < a->n; i++) {
+        uint32_t cur = a->span[i].t0_us;
+        const uint32_t end = a->span[i].t1_us;
+        while (j < b->n && b->span[j].t1_us <= cur) j++;
+        for (int k = j; k < b->n && b->span[k].t0_us < end; k++) {
+            if (b->span[k].t0_us > cur) {
+                lane_push(out, cur, b->span[k].t0_us < end
+                                     ? b->span[k].t0_us : end);
+            }
+            if (b->span[k].t1_us > cur) cur = b->span[k].t1_us;
+        }
+        lane_push(out, cur, end);
+    }
+}
+
+double ds4_tl_lane_busy_us(const ds4_tl_lane *l) {
+    if (!l) return 0.0;
+    double sum = 0.0;
+    for (int i = 0; i < l->n; i++)
+        sum += (double)(l->span[i].t1_us - l->span[i].t0_us);
+    return sum;
+}
+
 int ds4_tl_count(const ds4_tl *tl, int lane) {
     if (!tl || lane < 0 || lane >= DS4_TL_NLANES) return 0;
     return tl->lane[lane].n;
@@ -159,29 +234,25 @@ double ds4_tl_union_us(const ds4_tl *tl) {
     return sum;
 }
 
-int ds4_tl_paint(const ds4_tl *tl, int lane, int cols, unsigned char *level) {
+int ds4_tl_lane_paint(const ds4_tl_lane *l, uint32_t v0_us, uint32_t v_us,
+                      int cols, unsigned char *level) {
     if (!level || cols <= 0) return 0;
+    if (cols > 512) cols = 512;
     memset(level, 0, (size_t)cols);
-    if (!tl || lane < 0 || lane >= DS4_TL_NLANES) return 0;
-    const ds4_tl_lane *l = &tl->lane[lane];
-    if (l->n <= 0) return 0;
-    const uint32_t wall = tl->wall_us ? tl->wall_us : l->span[l->n - 1].t1_us;
-    if (!wall) return 0;
-    const uint32_t v0 = tl->v0_us;
-    const uint32_t v = tl->v_us ? tl->v_us : wall;
+    if (!l || l->n <= 0 || !v_us) return 0;
     /* Coverage per column: the share of the column's own time the lane was
      * busy, in 1/64ths. Spans in a lane are merged first, so their coverage
      * never overlaps and the sum below cannot count the same instant twice. */
     uint32_t cov[512];
-    if (cols > 512) cols = 512;
     memset(cov, 0, sizeof(cov[0]) * (size_t)cols);
-    const double colw = (double)v / (double)cols;
+    const double v0 = (double)v0_us, v = (double)v_us;
+    const double colw = v / (double)cols;
     for (int i = 0; i < l->n; i++) {
-        const double a = (double)l->span[i].t0_us - (double)v0;
-        const double b = (double)l->span[i].t1_us - (double)v0;
-        if (b <= 0.0 || a >= (double)v) continue;
+        const double a = (double)l->span[i].t0_us - v0;
+        const double b = (double)l->span[i].t1_us - v0;
+        if (b <= 0.0 || a >= v) continue;
         int c0 = (int)((a > 0.0 ? a : 0.0) / colw);
-        int c1 = (int)((b < (double)v ? b : (double)v) / colw);
+        int c1 = (int)((b < v ? b : v) / colw);
         if (c0 < 0) c0 = 0;
         if (c1 >= cols) c1 = cols - 1;
         for (int c = c0; c <= c1; c++) {
@@ -202,4 +273,15 @@ int ds4_tl_paint(const ds4_tl *tl, int lane, int cols, unsigned char *level) {
         painted++;
     }
     return painted;
+}
+
+int ds4_tl_paint(const ds4_tl *tl, int lane, int cols, unsigned char *level) {
+    if (!level || cols <= 0) return 0;
+    if (!tl || lane < 0 || lane >= DS4_TL_NLANES) {
+        memset(level, 0, (size_t)cols);
+        return 0;
+    }
+    const uint32_t wall = tl->wall_us ? tl->wall_us : 0;
+    const uint32_t v = tl->v_us ? tl->v_us : wall;
+    return ds4_tl_lane_paint(&tl->lane[lane], tl->v0_us, v, cols, level);
 }

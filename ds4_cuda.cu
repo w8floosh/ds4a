@@ -25629,6 +25629,65 @@ __global__ static void moe_down_f32_kernel(
     if (threadIdx.x == 0) down_out[(uint64_t)pair * out_dim + row] = partial[0];
 }
 
+/* The routed-expert kernels are asynchronous: the host knows when it finished
+ * *launching* them, not when they ran, so "GPU busy" taken on the host is a
+ * launch window. One event pair around the whole routed-MoE call measures the
+ * device time that call actually occupies, whatever kernel variant the
+ * dispatcher below picks -- which is exactly the time a better overlap could
+ * hide behind the expert uploads. Read back at the next layer, when both
+ * events have completed, so it costs no sync and no query on the hot path. */
+static struct {
+    cudaEvent_t ev[2];
+    cudaStream_t stream;
+    uint8_t dev;
+    int created;
+    int state;   /* 0 idle, 1 = start recorded, 2 = end recorded, readable */
+} g_moe_kernel_timing;
+
+static void ds4_moe_kernel_timing_collect(void) {
+    if (g_moe_kernel_timing.state != 2) return;
+    if (cudaEventQuery(g_moe_kernel_timing.ev[1]) != cudaSuccess) return;
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, g_moe_kernel_timing.ev[0],
+                             g_moe_kernel_timing.ev[1]) == cudaSuccess) {
+        ds4_profiler_note_step_dev(DS4_PSTEP_DEV_MOE, g_moe_kernel_timing.dev,
+                                   (uint64_t)(ms * 1e6f), 1, 0);
+    }
+    g_moe_kernel_timing.state = 0;
+}
+
+static void ds4_moe_kernel_timing_arm(cudaStream_t stream, uint8_t dev) {
+    ds4_moe_kernel_timing_collect();
+    /* A pair that has not been read yet costs this layer its sample rather
+     * than a sync or a query on the hot path. */
+    if (g_moe_kernel_timing.state != 0) { g_moe_kernel_timing.state = 0; return; }
+    if (!g_moe_kernel_timing.created) {
+        for (int i = 0; i < 2; i++)
+            if (cudaEventCreateWithFlags(&g_moe_kernel_timing.ev[i],
+                                         cudaEventDefault) != cudaSuccess)
+                return;
+        g_moe_kernel_timing.created = 1;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone)
+        return;  /* recording an event inside a capture is illegal */
+    g_moe_kernel_timing.stream = stream;
+    g_moe_kernel_timing.dev = dev;
+    if (cudaEventRecord(g_moe_kernel_timing.ev[0], stream) != cudaSuccess) return;
+    g_moe_kernel_timing.state = 1;
+}
+
+static void ds4_moe_kernel_timing_end(void) {
+    if (g_moe_kernel_timing.state != 1) return;
+    if (cudaEventRecord(g_moe_kernel_timing.ev[1],
+                        g_moe_kernel_timing.stream) != cudaSuccess) {
+        g_moe_kernel_timing.state = 0;
+        return;
+    }
+    g_moe_kernel_timing.state = 2;
+}
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -27621,7 +27680,9 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         if (!ds4_gpu_add_tensor(out, out, add_in,
                                 (uint32_t)(out->bytes / sizeof(float)))) return 0;
     }
-    return routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
+    ds4_moe_kernel_timing_arm(cuda_decode_stream(),
+                              (uint8_t)ds4_tensor_device_idx(out));
+    const int moe_ok = routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
                              gate_offset, up_offset, down_offset,
                              gate_type, down_type,
                              gate_expert_bytes, gate_row_bytes,
@@ -27629,6 +27690,8 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x,
                              layer_index, 1, force_resident ? 0 : 1, 0);
+    ds4_moe_kernel_timing_end();
+    return moe_ok;
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
     (void)force_resident;
