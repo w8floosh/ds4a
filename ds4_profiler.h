@@ -246,6 +246,15 @@ typedef enum {
     DS4_PSTEP_HOST_SAMPLE,
     DS4_PSTEP_HOST_OTHER,
     DS4_PSTEP_HOST_DETOK,         /* token text + frontend handoff         */
+    DS4_PSTEP_HOST_MOE_SYNC,      /* routed stage: drain before the ids    */
+    DS4_PSTEP_HOST_MOE_RESUME,    /* routed stage: reopen the command queue*/
+    DS4_PSTEP_HOST_MOE_DISPATCH,  /* routed stage: kernel dispatch         */
+    DS4_PSTEP_HOST_MOE_READBACK,  /* routed stage: wait for the router ids */
+    DS4_PSTEP_HOST_MOE_BOOK,      /* routed stage: dedupe + job build      */
+    DS4_PSTEP_HOST_MOE_TAIL,      /* routed stage: promotions + id remap   */
+    DS4_PSTEP_HOST_MOE_ALLOC,     /* routed stage: slab alloc / release    */
+    DS4_PSTEP_HOST_MOE_STALL,     /* routed stage: stage-bank reuse waits  */
+    DS4_PSTEP_HOST_MOE_ADOPT,     /* routed stage: D2D copy enqueue        */
 
     DS4_PSTEP_DEV_EMBED,
     DS4_PSTEP_DEV_ATTN_SCORE,

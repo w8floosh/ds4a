@@ -27682,6 +27682,7 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
     }
     ds4_moe_kernel_timing_arm(cuda_decode_stream(),
                               (uint8_t)ds4_tensor_device_idx(out));
+    const uint64_t t_dispatch = prof_now_ns();
     const int moe_ok = routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
                              gate_offset, up_offset, down_offset,
                              gate_type, down_type,
@@ -27691,6 +27692,9 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                              selected, weights, n_total_expert, n_expert, clamp, x,
                              layer_index, 1, force_resident ? 0 : 1, 0);
     ds4_moe_kernel_timing_end();
+    ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_DISPATCH,
+                               (uint8_t)ds4_tensor_device_idx(out),
+                               prof_now_ns() - t_dispatch, 1, 0);
     return moe_ok;
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
@@ -29353,6 +29357,12 @@ static int cuda_stream_selected_cache_begin_load(
      * correct for any GPU (primary, cache tier, future third card). */
     const uint8_t prof_dst = (uint8_t)(g_current_logical_tier < 0
                                        ? 0 : g_current_logical_tier);
+    /* The routed stage's host time is the token's critical path in streaming
+     * mode, so the load reports its own phases: bookkeeping before the first
+     * wave (no device work), and the promotions plus the synchronizing id
+     * remap after the uploads land. The reads, the copies and the upload wait
+     * are counted where they happen. */
+    const uint64_t stage_t_book0 = prof_now_ns();
     /* Time the copies themselves: how long the link was working on this
      * layer's experts, as opposed to how long the layer waited for them. */
     uint64_t dma_bytes = 0;
@@ -29680,6 +29690,7 @@ static int cuda_stream_selected_cache_begin_load(
     const uint64_t table_gate_bytes = alloc_count * table->gate_expert_bytes;
     const uint64_t table_down_bytes = alloc_count * table->down_expert_bytes;
     const int logical_tier = 0;
+    const uint64_t stage_t_alloc0 = prof_now_ns();
     if (g_stream_selected_cache.aliased ||
         (g_stream_selected_cache.logical_tier != logical_tier &&
          g_stream_selected_cache.slot_selected_ptr)) {
@@ -29692,6 +29703,8 @@ static int cuda_stream_selected_cache_begin_load(
         cuda_stream_selected_cache_invalidate();
         return 0;
     }
+    ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_ALLOC, prof_dst,
+                               prof_now_ns() - stage_t_alloc0, 1, 0);
     /* With the down table in host memory, pool-to-table D2D copies would need
      * a D2H path; skip the pool and stream this layer's misses instead. */
     if (g_stream_selected_cache.down_host_mapped || g_stream_selected_cache.up_host_mapped || g_stream_selected_cache.gate_host_mapped) pool_usable = 0;
@@ -29823,6 +29836,8 @@ static int cuda_stream_selected_cache_begin_load(
         }
 
         const size_t n_jobs = jobs.size();
+        ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_BOOK, prof_dst,
+                                   prof_now_ns() - stage_t_book0, 1, 0);
         const uint32_t n_waves = (uint32_t)((n_jobs + 3u) / 4u);
         size_t job_i = 0;
         /* Only the upload stream's DMA is bracketed (the D2D promotions come
@@ -29858,6 +29873,7 @@ static int cuda_stream_selected_cache_begin_load(
             }
             /* Wait for the copies of the wave that used this stage bank. */
             if (w >= 2) {
+                const uint64_t stage_t_stall0 = prof_now_ns();
                 for (int i = 0; i < 4; i++) {
                     if (cudaEventSynchronize(
                             g_stream_selected_stage_event[stage_base + (uint32_t)i])
@@ -29867,6 +29883,8 @@ static int cuda_stream_selected_cache_begin_load(
                         return 0;
                     }
                 }
+                ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_STALL, prof_dst,
+                                           prof_now_ns() - stage_t_stall0, 1, 0);
             }
             if (npj > 0 && !cuda_pread_pool_run(pj, npj)) {
                 if (getenv("DS4_CUDA_STREAM_TRACE") != NULL) {
@@ -29944,6 +29962,7 @@ static int cuda_stream_selected_cache_begin_load(
      * upload stream, after the miss H2D copies above.
      */
     int d2d_ok = 1;
+    const uint64_t stage_t_adopt0 = prof_now_ns();
     if (pool_usable) {
         for (uint32_t t = 0; t < table_count; t++) {
             if (pool_slot[t] < 0) continue;
@@ -30015,6 +30034,8 @@ static int cuda_stream_selected_cache_begin_load(
             }
         }
     }
+    ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_ADOPT, prof_dst,
+                               prof_now_ns() - stage_t_adopt0, 1, 0);
     /* One stream sync per layer: orders the miss uploads, peer copies and
      * promotions before the compute kernels read the table, and surfaces any
      * async copy error. (Previously up to three syncs per layer.) */
@@ -30076,6 +30097,7 @@ static int cuda_stream_selected_cache_begin_load(
     if (getenv("DS4_CUDA_STREAM_TRACE") != NULL) {
         fprintf(stderr, "ds4: stream trace layer %u d2d done\n", table->layer);
     }
+    const uint64_t stage_t_tail0 = prof_now_ns();
 
     if (!cuda_ok(cudaMemcpy(g_stream_selected_cache.slot_selected_ptr,
                             slot_ids.data(),
@@ -30105,6 +30127,8 @@ static int cuda_stream_selected_cache_begin_load(
     g_stream_selected_cache.slot_selected_tensor.owner = 0;
     g_stream_selected_cache.slot_selected_tensor.device_id = logical_tier;
     g_stream_selected_cache.valid = 1;
+    ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_TAIL, prof_dst,
+                               prof_now_ns() - stage_t_tail0, 1, 0);
     return 1;
 }
 

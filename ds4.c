@@ -23384,8 +23384,14 @@ static bool metal_graph_decode_cuda_selected_load(
         getenv("DS4_CUDA_STREAMING_EXPERT_CACHE_PROFILE") != NULL;
     const double t0 = profile ? now_sec() : 0.0;
 
+    const double t_entry = now_sec();
     if (ds4_gpu_end_commands() == 0) return false;
-    const double t_sync = profile ? now_sec() : 0.0;
+    const double t_sync = now_sec();
+    /* Draining the queue before the ids is a device wait, and it is the first
+     * thing the routed stage pays for: the router cannot be read until every
+     * command ahead of it has completed. */
+    ds4_profiler_note_step(DS4_PSTEP_HOST_MOE_SYNC,
+                           (uint64_t)((t_sync - t_entry) * 1e9), 1, 0);
 
     int32_t selected_ids[DS4_MAX_EXPERT_USED] = {0};
     bool ok = ds4_gpu_tensor_read(metal_graph_router_selected(g),
@@ -23393,7 +23399,9 @@ static bool metal_graph_decode_cuda_selected_load(
                                   selected_ids,
                                   (uint64_t)DS4_N_EXPERT_USED *
                                       sizeof(selected_ids[0])) != 0;
-    const double t_read = profile ? now_sec() : 0.0;
+    const double t_read = now_sec();
+    ds4_profiler_note_step(DS4_PSTEP_HOST_MOE_READBACK,
+                           (uint64_t)((t_read - t_sync) * 1e9), 1, 0);
 
     /* CUDA routing profiler: the selected ids are host-visible here, so the
      * shared expert profile can collect real routing frequencies on CUDA. */
@@ -23433,10 +23441,13 @@ static bool metal_graph_decode_cuda_selected_load(
                     selected_ids,
                     DS4_N_EXPERT_USED) != 0;
     }
-    const double t_load = profile ? now_sec() : 0.0;
+    const double t_load = now_sec();
 
     if (ds4_gpu_begin_commands() == 0) ok = false;
-    const double t_done = profile ? now_sec() : 0.0;
+    const double t_done = now_sec();
+    /* Resuming command recording re-opens the queue the ids drained. */
+    ds4_profiler_note_step(DS4_PSTEP_HOST_MOE_RESUME,
+                           (uint64_t)((t_done - t_load) * 1e9), 1, 0);
 
     if (profile) {
         fprintf(stderr,
