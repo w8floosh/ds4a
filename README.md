@@ -294,6 +294,9 @@ older records, `u` reloads it, `p` toggles stage capture and `r` resets
 aggregates. The help pane explains whichever profiler view is visible and lists
 the keys. The list is frozen while decoding so it cannot slide under the
 reader; new records are counted and appear on `u` or when decoding stops.
+Cards are numbered by CUDA device (fastest first), the same index the engine and
+the timeline use, so `GPU0` is the compute card even when `nvidia-smi` lists it
+second; the name is printed beside every number.
 The detail page of a token or prefill chunk opens with a timeline: one row
 per lane — CPU launch, each device, bytes in flight — on the record's own
 millisecond axis, so overlapping work is visible as rows filled at the same

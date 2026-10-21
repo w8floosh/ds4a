@@ -132,6 +132,15 @@ void ds4_gpu_profiler_set_device_resident(int device_id,
                                           uint32_t expert_entries,
                                           uint64_t expert_bytes);
 
+/* Tell the profiler which PCI device backs a CUDA device index. The device
+ * panel samples NVML, which enumerates cards by PCI bus order, while every
+ * other number in here (events, bytes, tiers) is numbered by CUDA device, and
+ * on this engine's default CUDA_DEVICE_ORDER=FASTEST_FIRST the two disagree:
+ * the panel called the primary card GPU0 and the timeline called it gpu1.
+ * Publishing the bus id lets the panel label a card the way the engine does.
+ * `bus_id` is the "domain:bus:device.function" string CUDA reports. */
+void ds4_profiler_set_device_pci(int cuda_index, const char *bus_id);
+
 /* Cheap monotone transfer counters per logical tier, read on the token path
  * without touching device state. `weight_into` is weight/expert bytes loaded
  * into the tier; `activation_io` is activation traffic in both directions.

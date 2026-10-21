@@ -3711,6 +3711,16 @@ extern "C" int ds4_gpu_init_multi(const ds4_gpu_config *cfg) {
             fprintf(stderr, "ds4: CUDA backend initialized on %s (sm_%d%d) dev=%d\n",
                     prop.name, prop.major, prop.minor, c->device_id);
         }
+        /* The profiler samples the cards through NVML, which numbers them by
+         * PCI bus order, while this file numbers them by CUDA device (fastest
+         * first, so not the same order). Hand over the bus id once so the
+         * device panel and the token timeline name a card the same way. */
+        {
+            char pci_bus[32];
+            if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), c->device_id)
+                == cudaSuccess)
+                ds4_profiler_set_device_pci(i, pci_bus);
+        }
         /* Per-device stream. */
         cudaStream_t s = NULL;
         if (!cuda_ok(cudaStreamCreate(&s), "init stream")) return 0;

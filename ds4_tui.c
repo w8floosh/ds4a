@@ -2701,7 +2701,11 @@ static void build_help(ds4_tui *t) {
                  "A spark strip is that series' recent history, scaled to its own "
                  "peak, with the current value on the right. VRAM and RAM are used "
                  "of total on that device and on the host; the SSD strip is scaled "
-                 "to a fixed 2 GB/s so a slow disk still shows its shape.");
+                 "to a fixed 2 GB/s so a slow disk still shows its shape. Cards are "
+                 "numbered the way the engine numbers them, which is CUDA device "
+                 "order (fastest first) and not nvidia-smi order, so GPU0 here is "
+                 "the compute card the timeline calls gpu0, even when nvidia-smi "
+                 "puts it second.");
         break;
     case PV_EXPERTS:
         para_put(d, ST_GRAY,

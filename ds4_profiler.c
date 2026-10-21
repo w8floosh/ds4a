@@ -269,6 +269,18 @@ static uint64_t           g_expert_next_seq;
 static double             g_trace_t0;
 static ds4_prof_dev_state g_dev_state[DS4_PEV_DEV_MAX];
 static int                g_dev_state_n;
+/* CUDA device index -> PCI bus id, published by the backend at init. Empty
+ * when the backend has no device profiler (or no PCI bus, e.g. Metal). */
+static char               g_dev_pci[DS4_PEV_DEV_MAX][32];
+static int                g_dev_pci_set[DS4_PEV_DEV_MAX];
+
+void ds4_profiler_set_device_pci(int cuda_index, const char *bus_id) {
+    if (cuda_index < 0 || cuda_index >= (int)DS4_PEV_DEV_MAX || !bus_id) return;
+    LOCK();
+    snprintf(g_dev_pci[cuda_index], sizeof(g_dev_pci[cuda_index]), "%s", bus_id);
+    g_dev_pci_set[cuda_index] = 1;
+    UNLOCK();
+}
 
 static const char *const k_event_names[DS4_PEV_COUNT] = {
     "expert transfer start", "expert transfer end", "expert cache hit",
@@ -374,9 +386,33 @@ static void sys_sample_now(sys_sample *s) {
 /* Query EVERY NVIDIA device, including ones this process does not use: a
  * token can be slowed by another card (display, browser) and the trace should
  * say so. dlopen keeps NVML an optional runtime dependency. */
+/* The identity of a card as both APIs spell it: "domain:bus:device.function".
+ * CUDA and NVML agree on this string; they disagree on index order. */
+typedef struct { unsigned domain, bus, dev, fn; } pci_key;
+
+static int pci_key_parse(const char *s, pci_key *k) {
+    if (!s || !k) return 0;
+    unsigned d = 0, b = 0, dv = 0, fn = 0;
+    if (sscanf(s, "%x:%x:%x.%x", &d, &b, &dv, &fn) != 4) return 0;
+    k->domain = d; k->bus = b; k->dev = dv; k->fn = fn;
+    return 1;
+}
+
+static int pci_key_equal(const pci_key *a, const pci_key *b) {
+    return a->domain == b->domain && a->bus == b->bus &&
+           a->dev == b->dev && a->fn == b->fn;
+}
+
 static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
     typedef struct { unsigned int gpu, memory; } nvml_util;
     typedef struct { unsigned long long total, free, used; } nvml_mem;
+    /* nvmlPciInfo_t: the bus id arrives last, so a definition up to that field
+     * is enough to read it, and the version suffix has not changed the layout. */
+    typedef struct {
+        char bus_id_legacy[16];
+        unsigned domain, bus, device, pci_device_id, pci_subsystem_id;
+        char bus_id[32];
+    } nvml_pci;
     static int tried;
     static void *lib;
     static int (*p_count)(unsigned *) ;
@@ -385,6 +421,7 @@ static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
     static int (*p_name)(void *, char *, unsigned);
     static int (*p_util)(void *, nvml_util *);
     static int (*p_mem)(void *, nvml_mem *);
+    static int (*p_pci)(void *, nvml_pci *);
     *out_n = 0;
     if (!tried) {
         tried = 1;
@@ -396,16 +433,30 @@ static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
             *(void **)(&p_name)  = dlsym(lib, "nvmlDeviceGetName");
             *(void **)(&p_util)  = dlsym(lib, "nvmlDeviceGetUtilizationRates");
             *(void **)(&p_mem)   = dlsym(lib, "nvmlDeviceGetMemoryInfo");
+            *(void **)(&p_pci)   = dlsym(lib, "nvmlDeviceGetPciInfo_v3");
+            if (!p_pci) *(void **)(&p_pci) = dlsym(lib, "nvmlDeviceGetPciInfo_v2");
         }
     }
     if (!lib || !p_init || !p_count || !p_handle || p_init() != 0) return;
     unsigned n = 0;
     if (p_count(&n) != 0) return;
     if (n > DS4_PEV_DEV_MAX) n = DS4_PEV_DEV_MAX;
+
+    char     map_pci[DS4_PEV_DEV_MAX][32];
+    int      map_set[DS4_PEV_DEV_MAX];
+    LOCK();
+    memcpy(map_pci, g_dev_pci, sizeof(map_pci));
+    memcpy(map_set, g_dev_pci_set, sizeof(map_set));
+    UNLOCK();
+
+    ds4_prof_dev_state row[DS4_PEV_DEV_MAX];
+    pci_key row_key[DS4_PEV_DEV_MAX];
+    int     row_ok[DS4_PEV_DEV_MAX];
+    int     rows = 0;
     for (unsigned i = 0; i < n; i++) {
         void *h = NULL;
         if (p_handle(i, &h) != 0 || !h) continue;
-        ds4_prof_dev_state *s = &out[*out_n];
+        ds4_prof_dev_state *s = &row[rows];
         memset(s, 0, sizeof(*s));
         s->device = (int)i;
         if (p_name) p_name(h, s->name, sizeof(s->name));
@@ -413,6 +464,45 @@ static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
         if (p_util && p_util(h, &u) == 0) s->util_pct = u.gpu;
         nvml_mem m = {0, 0, 0};
         if (p_mem && p_mem(h, &m) == 0) { s->mem_used = m.used; s->mem_total = m.total; }
+        row_key[rows].domain = row_key[rows].bus = 0;
+        row_key[rows].dev = row_key[rows].fn = 0;
+        row_ok[rows] = 0;
+        if (p_pci) {
+            nvml_pci pi;
+            memset(&pi, 0, sizeof(pi));
+            if (p_pci(h, &pi) == 0) {
+                row_key[rows].domain = pi.domain;
+                row_key[rows].bus = pi.bus;
+                row_key[rows].dev = pi.device;
+                row_key[rows].fn = 0;
+                row_ok[rows] = 1;
+                if (!pci_key_parse(pi.bus_id, &row_key[rows]))
+                    row_ok[rows] = pci_key_parse(pi.bus_id_legacy, &row_key[rows]);
+            }
+        }
+        rows++;
+    }
+
+    /* Cards the engine knows come first, numbered the way it numbers them, so
+     * "gpu0" means one card in the timeline and in the device panel. A card
+     * the engine was not given keeps its NVML number after them; its name is
+     * printed beside it, which is how it stays identifiable. */
+    for (int ci = 0; ci < (int)DS4_PEV_DEV_MAX; ci++) {
+        if (!map_set[ci]) continue;
+        pci_key want;
+        if (!pci_key_parse(map_pci[ci], &want)) continue;
+        for (int r = 0; r < rows; r++) {
+            if (!row_ok[r] || !pci_key_equal(&row_key[r], &want)) continue;
+            out[*out_n] = row[r];
+            out[*out_n].device = ci;
+            (*out_n)++;
+            row_ok[r] = 0;              /* consumed */
+            break;
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        if (!row_ok[r]) continue;
+        out[*out_n] = row[r];
         (*out_n)++;
     }
 }
