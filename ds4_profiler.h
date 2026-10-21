@@ -329,6 +329,13 @@ void ds4_profiler_trace_token(uint32_t token_seq);
 void ds4_profiler_trace_expert(uint16_t layer, uint16_t expert,
                                uint8_t source, uint8_t src_gpu,
                                uint8_t dest_gpu, uint32_t bytes);
+/* A copy that has already happened, with its measured duration: the request /
+ * consumed pair above says when an expert was wanted and when the layer could
+ * finally read it, which is demand, not occupancy. This one is the DMA itself,
+ * so a timeline can show how much of a token the link was actually working. */
+void ds4_profiler_trace_dma(uint16_t layer, uint8_t device, uint32_t bytes,
+                            uint32_t dur_ns);
+
 /* Copy the ring in chronological order; returns the number of valid entries. */
 int  ds4_profiler_trace_snapshot(ds4_prof_expert_trace *out, int max);
 /* Sequence number of the token currently being traced. */
@@ -350,6 +357,7 @@ enum {
     DS4_PEV_XFER_ACT_END,
     DS4_PEV_SAMPLE,
     DS4_PEV_ROUTE,
+    DS4_PEV_DMA,          /* a measured H2D copy window (link, not demand) */
     DS4_PEV_STAGE,        /* one named scheduler stage finished */
     DS4_PEV_DETOK,        /* token text produced / pushed to the UI */
     DS4_PEV_STALL,        /* long host stall with no measured step */

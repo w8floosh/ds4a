@@ -29,6 +29,7 @@ enum {
     DS4_TL_DEV0,       /* primary device busy (host-observed sync window)   */
     DS4_TL_DEV1,       /* cache/tier device busy                            */
     DS4_TL_XFER,       /* bytes in flight: expert uploads, peer copies, I/O  */
+    DS4_TL_DMA,        /* the copy stream itself, measured (link occupancy)  */
     DS4_TL_WAIT,       /* host blocked: stream sync, upload wait, readback  */
     DS4_TL_DEV0_IN,    /* bytes in flight toward device 0 (subset of XFER)  */
     DS4_TL_DEV1_IN,    /* bytes in flight toward device 1                   */

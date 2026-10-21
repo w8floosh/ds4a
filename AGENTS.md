@@ -54,3 +54,27 @@ At every major change where one of the following could be affected, make sure to
 2. Test the SSD streaming path.
 3. Test the distributed inference if it could be affected, but ask the user before doing so.
 4. Check if CUDA could be broken after the change, and ask the user to give you access to the CUDA machine to actually test if everything is still fine.
+
+On the CUDA streaming machine, every live test run uses the full expert arena
+and a 96k context. Do not test with a small arena or a short context: the
+pinned arena is the hot set, and a run that leaves it partly empty measures a
+different engine.
+
+```
+./ds4 -m ds4flash.gguf -c 96000 -t 8 --prefill-chunk 1024 --gpu-devices 0,1 \
+    --ssd-streaming --expert-arena 58GB --expert-arena-preload 58GB \
+    --nothink --tui
+```
+
+Two properties must hold on such a run, and a test that shows either failing is
+a bug report, not a slow run:
+
+1. **The preload fills the arena to its last slot.** `experts == capacity /
+   expert_bytes`, the profiler's "filled ... (100%)" line, and no free slot left
+   for an admission. A preload that stops at 60% means the fill gave up early.
+2. **Nothing is fetched from the SSD afterwards** for an expert the arena holds:
+   arena hits do all the work, misses are zero once the preload is done.
+
+`--expert-arena` is GiB (58GB means 58 GiB). The engine may reserve less than
+requested when the box cannot pin it all; the requirement is that the preload
+fills whatever it did reserve.

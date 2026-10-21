@@ -1438,6 +1438,9 @@ static uint64_t g_model_stage_bytes;
 static void *g_stream_selected_stage_raw[8];
 static void *g_stream_selected_stage[8];
 static cudaEvent_t g_stream_selected_stage_event[8];
+/* Brackets around a layer's H2D copies, so the timeline can show how long the
+ * link was copying instead of how long the layer waited for its experts. */
+static cudaEvent_t g_stream_dma_event[2];
 static uint64_t g_stream_selected_stage_bytes;
 static cudaStream_t g_stream_selected_upload_stream;
 
@@ -29287,6 +29290,10 @@ static int cuda_stream_selected_cache_begin_load(
      * correct for any GPU (primary, cache tier, future third card). */
     const uint8_t prof_dst = (uint8_t)(g_current_logical_tier < 0
                                        ? 0 : g_current_logical_tier);
+    /* Time the copies themselves: how long the link was working on this
+     * layer's experts, as opposed to how long the layer waited for them. */
+    uint64_t dma_bytes = 0;
+    int dma_timed = 0;
     /* Close the previous layer's transfer events. By the time the next layer
      * starts loading, every copy issued for the previous one has completed
      * (that layer's compute depended on it), so this is the honest end of
@@ -29755,6 +29762,25 @@ static int cuda_stream_selected_cache_begin_load(
         const size_t n_jobs = jobs.size();
         const uint32_t n_waves = (uint32_t)((n_jobs + 3u) / 4u);
         size_t job_i = 0;
+        /* Only the upload stream's DMA is bracketed (the D2D promotions come
+         * after), and the pair is read after the layer sync below, so measuring
+         * costs no extra wait. */
+        if (ds4_profiler_stage_capture_enabled() || ds4_profiler_record_enabled()) {
+            for (int i = 0; i < 2; i++) {
+                if (!g_stream_dma_event[i] &&
+                    cudaEventCreate(&g_stream_dma_event[i]) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    g_stream_dma_event[i] = NULL;
+                }
+            }
+            if (g_stream_dma_event[0] && g_stream_dma_event[1] &&
+                cudaEventRecord(g_stream_dma_event[0],
+                                g_stream_selected_upload_stream) == cudaSuccess) {
+                dma_timed = 1;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         for (uint32_t w = 0; w < n_waves; w++) {
             const uint32_t stage_base = (w & 1u) ? 4u : 0u;
             cuda_pread_job pj[4];
@@ -29806,6 +29832,7 @@ static int cuda_stream_selected_cache_begin_load(
             /* Async H2D copies of this wave's preads. */
             for (int i = 0; i < npj; i++) {
                 prof_note_tx(0, pj[i].bytes);
+                dma_bytes += pj[i].bytes;
                 prof_note_weight(0, pj[i].bytes);
                 char *dst = (char *)pj[i].dst + pj[i].dst_off;
                 uint64_t hoff = 0;
@@ -29929,9 +29956,28 @@ static int cuda_stream_selected_cache_begin_load(
      * promotions before the compute kernels read the table, and surfaces any
      * async copy error. (Previously up to three syncs per layer.) */
     if (d2d_ok) {
+        if (dma_timed && dma_bytes &&
+            cudaEventRecord(g_stream_dma_event[1],
+                            g_stream_selected_upload_stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            dma_timed = 0;
+        }
         const uint64_t w0 = prof_now_ns();
         const cudaError_t se = cudaStreamSynchronize(g_stream_selected_upload_stream);
         const uint64_t wdt = prof_now_ns() - w0;
+        if (dma_timed && dma_bytes) {
+            float dma_ms = 0.f;
+            if (cudaEventElapsedTime(&dma_ms, g_stream_dma_event[0],
+                                     g_stream_dma_event[1]) == cudaSuccess &&
+                dma_ms > 0.f) {
+                ds4_profiler_trace_dma((uint16_t)table->layer, prof_dst,
+                                       (uint32_t)(dma_bytes > UINT32_MAX
+                                                      ? UINT32_MAX : dma_bytes),
+                                       (uint32_t)((double)dma_ms * 1e6));
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         g_prof_device_wait_ns += wdt;
         g_prof_upload_wait_ns += wdt;
         ds4_profiler_note_step_dev(DS4_PSTEP_WAIT_UPLOAD, prof_dst, wdt, 1, 0);

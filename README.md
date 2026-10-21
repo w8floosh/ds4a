@@ -311,7 +311,14 @@ A CPU blocked inside a sync it just issued is overlap, not loss, so it is not a
 cause. A device-efficiency line reports the share of the token the GPUs were
 working. A bar's weight is the lane's duty in that column, and each lane drops
 the time a more specific lane already covers, so a read that blocked the CPU is
-counted once. `t` opens the
+counted once. Two of the rows look alike and are not: `xfer` is demand (an expert
+was wanted from the moment it was asked for until the layer that needed it could
+read it, so it spans the compute behind it), while `dma` is the copy stream
+measured with an event pair around the copies, so it alone says how much of the
+token the link was actually working and at what rate. When `dma` runs near the
+card's PCIe peak, the idle time that remains is the serial chain attention,
+router, upload, MoE, and no amount of lookahead removes it: the router for a
+layer cannot run before that layer's attention. `t` opens the
 timeline full width (with `+`/`-` zoom and Left/Right panning, since a 2 µs
 launch is invisible in a whole-token view), and `Ctrl-Y` copies it.
 

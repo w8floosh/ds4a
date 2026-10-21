@@ -286,7 +286,7 @@ static const char *const k_event_names[DS4_PEV_COUNT] = {
     "expert transfer start", "expert transfer end", "expert cache hit",
     "compute start", "compute end", "activation transfer start",
     "activation transfer end", "choose token", "route experts",
-    "stage complete", "detokenize", "host stall",
+    "stage complete", "detokenize", "host stall", "dma copy",
 };
 
 const char *ds4_profiler_event_kind(uint16_t kind) {
@@ -885,6 +885,17 @@ void ds4_profiler_trace_event(uint16_t kind, uint16_t layer, uint16_t expert,
         return;
     LOCK();
     event_add_locked(kind, 0, layer, expert, device, bytes, 0, 0);
+    UNLOCK();
+}
+
+void ds4_profiler_trace_dma(uint16_t layer, uint8_t device, uint32_t bytes,
+                            uint32_t dur_ns) {
+    if (dur_ns == 0) return;
+    if (!g_stage_capture && !g_record_enabled && !ds4_profiler_trace_enabled())
+        return;
+    LOCK();
+    /* t_us is the window's end, as for a stage: the timeline derives the span. */
+    event_add_locked(DS4_PEV_DMA, 0, layer, 0, device, bytes, dur_ns, 0);
     UNLOCK();
 }
 

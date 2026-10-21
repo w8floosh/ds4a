@@ -203,6 +203,7 @@ struct ds4_tui {
     uint32_t tl_wall_us;
     uint32_t tl_v0_us, tl_v_us;  /* the overlay's zoom window, 0 = whole token */
     ds4_tl_lane dev_idle[2][5];  /* each device's idle time, by cause */
+    uint64_t tl_dma_bytes;       /* bytes the copy stream carried this record */
     int dev_attr[2];             /* 0 when that device has no window */
     uint64_t tl_built_seq;       /* record the lanes were built from */
     int tl_built_n;              /* its event count, so a reopen rebuilds */
@@ -1866,6 +1867,7 @@ static const struct {
 } k_tl_lanes[] = {
     { DS4_TL_HOST, "host", ST_CYAN },
     { DS4_TL_XFER, "xfer", ST_YELLOW },
+    { DS4_TL_DMA, "dma", ST_GREEN },
 };
 
 /* Why a device was not busy. The four are a partition of its idle time, in the
@@ -2022,6 +2024,7 @@ static void timeline_build(ds4_tui *t) {
     t->tl_wall_us = wall_us;
     ds4_tl_init(&t->tl, wall_us);
     t->detail_open_xfer = 0;
+    t->tl_dma_bytes = 0;
     t->tl_note[0] = '\0';
     if (!t->detail_ready) return;
 
@@ -2074,6 +2077,16 @@ static void timeline_build(ds4_tui *t) {
             }
             break;
         }
+        case DS4_PEV_DMA:
+            /* The event carries its own measured duration, so the span is
+             * exact: [end - dur, end] is when the link was copying. */
+            if (e->dur_ns)
+                ds4_tl_push(&t->tl, DS4_TL_DMA,
+                            e->t_us > (uint32_t)(e->dur_ns / 1000u)
+                                ? e->t_us - (uint32_t)(e->dur_ns / 1000u) : 0,
+                            e->t_us);
+            t->tl_dma_bytes += e->bytes;
+            break;
         case DS4_PEV_COMPUTE_START:
             tl_pending_open(comp, 8, e->t_us, e->device, 0, e->device);
             break;
@@ -2215,10 +2228,11 @@ static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
         }
     }
     for (int i = 0; i < (int)(sizeof(k_tl_lanes) / sizeof(k_tl_lanes[0])); i++) {
-        if (k_tl_lanes[i].lane != DS4_TL_XFER) continue;
-        if (ds4_tl_count(&t->tl, DS4_TL_XFER) == 0) continue;
-        tl_row(t, d, labelw, cols, k_tl_lanes[i].name,
-               &t->tl.lane[DS4_TL_XFER], k_tl_lanes[i].style, zoomed);
+        const int lane = k_tl_lanes[i].lane;
+        if (lane != DS4_TL_XFER && lane != DS4_TL_DMA) continue;
+        if (ds4_tl_count(&t->tl, lane) == 0) continue;
+        tl_row(t, d, labelw, cols, k_tl_lanes[i].name, &t->tl.lane[lane],
+               k_tl_lanes[i].style, zoomed);
     }
 
     /* The verdict in numbers: how much of the record the devices worked, and
@@ -2250,6 +2264,17 @@ static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
             }
             doc_line(d, ST_GRAY, "%s", line);
         }
+        const double dma_ms = ds4_tl_lane_us(&t->tl, DS4_TL_DMA) / 1000.0;
+        if (dma_ms > 0.0) {
+            const double demand_ms = ds4_tl_lane_us(&t->tl, DS4_TL_XFER) / 1000.0;
+            doc_line(d, ST_TITLE,
+                     " copy stream %.1f ms of %.1f (%.0f%% busy), %.0f MiB at"
+                     " %.1f GB/s; demand spanned %.1f ms",
+                     dma_ms, wall_ms, wall_ms > 0 ? 100.0 * dma_ms / wall_ms : 0.0,
+                     (double)t->tl_dma_bytes / (1024.0 * 1024.0),
+                     dma_ms > 0 ? (double)t->tl_dma_bytes / (dma_ms * 1e6) : 0.0,
+                     demand_ms);
+        }
         const double covered = ds4_tl_union_us(&t->tl) / 1000.0;
         doc_line(d, ST_GRAY,
                  " covered %.1f of %.1f ms (%.0f%%) by a measurement", covered,
@@ -2258,7 +2283,8 @@ static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
     doc_line(d, ST_GRAY, " host=CPU launching, gpuN=device busy, gpuN causes=what"
              " that card waited for while idle (bytes=its own data in flight,"
              " bus=other traffic, host=CPU not ready, peer=other card busy),"
-             " xfer=all bytes in flight");
+             " xfer=all bytes in flight (demand), dma=the copy stream itself,"
+             " measured");
     doc_line(d, ST_GRAY, " bar weight is the lane's duty in the column:"
              " \u2591 <25%%, \u2592 25-75%%, \u2588 >75%%; %.1f-%.1f ms of %.1f",
              (double)t->tl.v0_us / 1000.0,
@@ -2679,7 +2705,13 @@ static void build_help(ds4_tui *t) {
         para_put(d, ST_GRAY,
                  "The timeline is the same record as a picture. host is the CPU "
                  "launching a stage, gpuN is a device window the host waited "
-                 "for, xfer is bytes in flight. Each device's idle time is then "
+                 "for, xfer is bytes in flight: an expert was wanted until the "
+                 "layer that needed it could read it, which spans the compute "
+                 "behind it. dma is the copy stream itself, measured with an "
+                 "event pair around the H2D copies, so it is the only row that "
+                 "says how much of the token the link was working: when it sits "
+                 "at its peak rate the remaining idle is the serial chain "
+                 "attention, router, upload, MoE, not a slow link. Each device's idle time is then "
                  "split by what it waited for: bytes (its own data still in flight: "
                  "bandwidth), bus (other traffic on the bus, so this card had no "
                  "work while bytes moved), host (the CPU had not launched the next "

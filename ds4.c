@@ -34048,6 +34048,59 @@ static bool metal_graph_seed_host_expert_arena(
         experts[il][counts[il]++] = (int32_t)ex;
     }
 
+    /* The hotlist is a prior, not the whole model: it ranks a few thousand
+     * experts and the device bank already owns the hottest of them, so asking
+     * for a preload larger than that came up short — the pin ended up a third
+     * empty while the SSD kept re-reading experts that had room. Top the set up
+     * to the last whole slot, one expert per layer per round, so the extra
+     * slots spread over every layer instead of piling onto the layers whose
+     * experts happened to be ranked. Any resident expert is a host read that no
+     * longer happens; past the hotlist the order is only a tie-break. */
+    uint32_t chosen = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) chosen += counts[il];
+    if (chosen < slots_fill) {
+        uint8_t picked[DS4_MAX_LAYER][(DS4_MAX_EXPERT + 7) / 8];
+        uint32_t next[DS4_MAX_LAYER];
+        memset(picked, 0, sizeof(picked));
+        memset(next, 0, sizeof(next));
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++)
+            for (uint32_t k = 0; k < counts[il]; k++) {
+                const uint32_t ex = (uint32_t)experts[il][k];
+                if (ex < DS4_MAX_EXPERT)
+                    picked[il][ex / 8] |= (uint8_t)(1u << (ex % 8));
+            }
+        int progress = 1;
+        while (chosen < slots_fill && progress) {
+            progress = 0;
+            for (uint32_t il = 0; il < DS4_N_LAYER && chosen < slots_fill; il++) {
+                const ds4_layer_weights *layer = &weights->layer[il];
+                if (!layer->ffn_gate_exps || !layer->ffn_up_exps ||
+                    !layer->ffn_down_exps) {
+                    continue;
+                }
+                const uint64_t gr = routed_expert_row_bytes(layer->ffn_gate_exps);
+                const uint64_t dr = routed_expert_row_bytes(layer->ffn_down_exps);
+                if (gr == 0 || dr == 0 ||
+                    layer->ffn_gate_exps->dim[1] * gr != gate_bytes ||
+                    layer->ffn_down_exps->dim[1] * dr != down_bytes) {
+                    continue;   /* off-class: seeded as cold below */
+                }
+                const uint32_t n_ex = (uint32_t)layer->ffn_gate_exps->dim[1];
+                while (next[il] < n_ex && next[il] < DS4_MAX_EXPERT) {
+                    const uint32_t ex = next[il]++;
+                    if (bank_active && g_gpu_tier_lut[il][ex] >= 0) continue;
+                    if (picked[il][ex / 8] & (1u << (ex % 8))) continue;
+                    if (counts[il] >= DS4_MAX_EXPERT) break;
+                    picked[il][ex / 8] |= (uint8_t)(1u << (ex % 8));
+                    experts[il][counts[il]++] = (int32_t)ex;
+                    chosen++;
+                    progress = 1;
+                    break;
+                }
+            }
+        }
+    }
+
     const double t0 = now_sec();
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (counts[il] == 0) continue;
