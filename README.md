@@ -79,8 +79,8 @@ reads, so this fork adds:
   (`set-clipboard on` in tmux); `Y` in the profiler copies the whole visible view
   instead of the window, so every record page and the full detail of the open
   token come along. The detail page draws a Gantt-style timeline of the open
-  token: CPU launch, device, bytes-in-flight and blocked-wait lanes on one
-  millisecond axis, with `t` to see it full width. The chat line accepts
+  token: CPU launch, each device with the causes of its idle time, and
+  bytes-in-flight on one millisecond axis, with `t` to see it full width. The chat line accepts
   bracketed pastes as one paste instead of a burst of keys.
   `--profile-dump FILE|-` writes the same numbers as text when the run ends, so
   a scripted run can be measured without a terminal; add `--profile-capture` to
@@ -295,12 +295,20 @@ aggregates. The help pane explains whichever profiler view is visible and lists
 the keys. The list is frozen while decoding so it cannot slide under the
 reader; new records are counted and appear on `u` or when decoding stops.
 The detail page of a token or prefill chunk opens with a timeline: one row
-per lane — CPU launch, each device, bytes in flight, host blocked — on the
-record's own millisecond axis, so overlapping work is visible as rows filled at
-the same column. A bar's weight is the lane's duty in that column, and each
-lane drops the time a more specific lane already covers, so a read that blocked
-the CPU is counted once. A device-efficiency line reports what share of the
-token the GPUs were working and what they spent waiting for bytes. `t` opens the
+per lane — CPU launch, each device, bytes in flight — on the record's own
+millisecond axis, so overlapping work is visible as rows filled at the same
+column. Under each device sit the causes of the time it was *not* working, as a
+partition of it: `bytes` (its own data still in flight), `bus` (other traffic,
+so the card had nothing to do while bytes moved), `host` (the CPU had not
+launched the next stage), `peer` (the other card was computing) and `idle`
+(nothing outstanding). Those rows answer why a token cannot go faster without
+guessing: a large `bytes` is bandwidth, a large `host` is launch overhead, and a
+large `bus` on an otherwise idle card means the work was never assigned to it.
+A CPU blocked inside a sync it just issued is overlap, not loss, so it is not a
+cause. A device-efficiency line reports the share of the token the GPUs were
+working. A bar's weight is the lane's duty in that column, and each lane drops
+the time a more specific lane already covers, so a read that blocked the CPU is
+counted once. `t` opens the
 timeline full width (with `+`/`-` zoom and Left/Right panning, since a 2 µs
 launch is invisible in a whole-token view), and `Ctrl-Y` copies it.
 

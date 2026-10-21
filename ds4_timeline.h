@@ -30,6 +30,8 @@ enum {
     DS4_TL_DEV1,       /* cache/tier device busy                            */
     DS4_TL_XFER,       /* bytes in flight: expert uploads, peer copies, I/O  */
     DS4_TL_WAIT,       /* host blocked: stream sync, upload wait, readback  */
+    DS4_TL_DEV0_IN,    /* bytes in flight toward device 0 (subset of XFER)  */
+    DS4_TL_DEV1_IN,    /* bytes in flight toward device 1                   */
     DS4_TL_NLANES
 };
 
@@ -84,6 +86,29 @@ double ds4_tl_union_us(const ds4_tl *tl);
 /* Zoom the drawn window to [v0_us, v0_us + v_us). The window is clamped to the
  * record: `v_us` 0 or a window past the wall falls back to the whole record. */
 void ds4_tl_set_view(ds4_tl *tl, uint32_t v0_us, uint32_t v_us);
+
+/* ---- lane algebra --------------------------------------------------------
+ * The idle time of a device is not one number: it is the time it was not
+ * occupied, and each piece of it has a cause. These build that split from the
+ * lanes, and they are set operations on sorted interval lists, so the answer
+ * for a cause and the answer for its complement cannot drift apart.
+ */
+
+void   ds4_tl_lane_clear(ds4_tl_lane *l);
+/* out = [0, wall) minus `in`, i.e. the time the lane was idle. */
+void   ds4_tl_lane_not(ds4_tl_lane *out, const ds4_tl_lane *in, uint32_t wall_us);
+/* out = the time both lanes cover: idle while that other thing happened. */
+void   ds4_tl_lane_and(ds4_tl_lane *out, const ds4_tl_lane *a,
+                       const ds4_tl_lane *b);
+/* out = the time `a` covers that `b` does not. */
+void   ds4_tl_lane_sub(ds4_tl_lane *out, const ds4_tl_lane *a,
+                       const ds4_tl_lane *b);
+/* Covered time of a lane that is already sorted and merged. */
+double ds4_tl_lane_busy_us(const ds4_tl_lane *l);
+
+/* Same as ds4_tl_paint, for a lane that is not part of a ds4_tl. */
+int  ds4_tl_lane_paint(const ds4_tl_lane *l, uint32_t v0_us, uint32_t v_us,
+                       int cols, unsigned char *level);
 
 /* Fill `level` with one level per column over the drawn window: 0 for a
  * column the lane does not touch, 1 to 3 by how much of it the lane covers.

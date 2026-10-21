@@ -202,6 +202,8 @@ struct ds4_tui {
     ds4_tl tl;
     uint32_t tl_wall_us;
     uint32_t tl_v0_us, tl_v_us;  /* the overlay's zoom window, 0 = whole token */
+    ds4_tl_lane dev_idle[2][5];  /* each device's idle time, by cause */
+    int dev_attr[2];             /* 0 when that device has no window */
     uint64_t tl_built_seq;       /* record the lanes were built from */
     int tl_built_n;              /* its event count, so a reopen rebuilds */
     char tl_note[220];
@@ -1855,21 +1857,33 @@ static void build_tokens(ds4_tui *t) {
 
 /* ---------------------------------------------------------------- timeline -- */
 
-/* The lanes, in the order they are drawn: what the CPU did, what each device
- * did, what was in flight, and what the host waited for. Two lanes filled at
- * the same column is the overlap the reader came for. */
+/* The rows that are a measurement of their own. A device's row is written by
+ * the renderer, because the causes of its idle time hang under it. */
 static const struct {
     int lane;
     const char *name;
     unsigned char style;
 } k_tl_lanes[] = {
     { DS4_TL_HOST, "host", ST_CYAN },
-    { DS4_TL_DEV0, "gpu0", ST_GREEN },
-    { DS4_TL_DEV1, "gpu1", ST_MAGENTA },
     { DS4_TL_XFER, "xfer", ST_YELLOW },
-    { DS4_TL_WAIT, "wait", ST_BLUE },
 };
-#define TUI_TL_LANES ((int)(sizeof(k_tl_lanes) / sizeof(k_tl_lanes[0])))
+
+/* Why a device was not busy. The four are a partition of its idle time, in the
+ * order they are taken out of it, and each one names a different fix: more
+ * bandwidth, a faster host, a better split of the work, or nothing to fix. */
+enum { TL_IDLE_BYTES, TL_IDLE_BUS, TL_IDLE_HOST, TL_IDLE_PEER, TL_IDLE_NONE,
+       TL_IDLE_CAUSES };
+
+static const struct {
+    const char *name;
+    unsigned char style;
+} k_tl_cause[TL_IDLE_CAUSES] = {
+    { "bytes", ST_YELLOW },    /* this card's own data was still in flight */
+    { "bus",   ST_CYAN },      /* other traffic on the bus, this card uninvolved */
+    { "host",  ST_CYAN },      /* the CPU had not launched the next stage yet */
+    { "peer",  ST_MAGENTA },   /* the other device was computing */
+    { "idle",  ST_GRAY },      /* nothing was outstanding: sampling, gaps */
+};
 
 static int tl_lane_for_category(const char *cat, uint8_t device) {
     if (cat && !strcmp(cat, "wait")) return DS4_TL_WAIT;
@@ -1884,11 +1898,12 @@ static int tl_lane_for_category(const char *cat, uint8_t device) {
 typedef struct {
     uint32_t t_us;
     uint16_t layer, expert;
+    uint8_t dev;
     uint8_t used;
 } tl_pending;
 
 static void tl_pending_open(tl_pending *p, int n, uint32_t t_us,
-                            uint16_t layer, uint16_t expert) {
+                            uint16_t layer, uint16_t expert, uint8_t dev) {
     int slot = -1;
     for (int i = 0; i < n && slot < 0; i++) if (!p[i].used) slot = i;
     if (slot < 0) {                     /* full: retire the oldest start */
@@ -1898,6 +1913,7 @@ static void tl_pending_open(tl_pending *p, int n, uint32_t t_us,
     p[slot].t_us = t_us;
     p[slot].layer = layer;
     p[slot].expert = expert;
+    p[slot].dev = dev;
     p[slot].used = 1;
 }
 
@@ -1928,8 +1944,7 @@ static void timeline_note_neighbours(ds4_tui *t) {
     const int has_prev = r->seq > 0 && ds4_profiler_record_get(r->seq - 1, &prev);
     const int has_next = ds4_profiler_record_get(r->seq + 1, &next);
     w += snprintf(out + w, cap - (size_t)w,
-                  " boundary: this record runs %.1f ms; ",
-                  r->ms);
+                  " boundary: this record runs %.1f ms; ", r->ms);
     if (has_prev) {
         const double gap = r->start_ns > prev.end_ns
             ? (double)(r->start_ns - prev.end_ns) / 1e6
@@ -1957,6 +1972,43 @@ static void timeline_note_neighbours(ds4_tui *t) {
         snprintf(out + w, cap - (size_t)w,
                  "; %d transfer(s) were still in flight at the close",
                  t->detail_open_xfer);
+}
+
+/* Split each device's idle time by what it was waiting for. This is the number
+ * that explains a token's rate: a device that is idle because its bytes are
+ * in flight wants bandwidth, one that is idle because the CPU had not launched
+ * yet has a host problem, one that is idle while its peer computes is an
+ * imbalance, and the rest is time nothing was outstanding. */
+static void timeline_attribute(ds4_tui *t) {
+    const uint32_t wall = t->tl.wall_us;
+    for (int di = 0; di < 2; di++) {
+        const int lane = di == 0 ? DS4_TL_DEV0 : DS4_TL_DEV1;
+        const int peer = di == 0 ? DS4_TL_DEV1 : DS4_TL_DEV0;
+        for (int c = 0; c < TL_IDLE_CAUSES; c++)
+            ds4_tl_lane_clear(&t->dev_idle[di][c]);
+        t->dev_attr[di] = 0;
+        if (!wall || ds4_tl_count(&t->tl, lane) == 0) continue;
+        t->dev_attr[di] = 1;
+        /* The card's own inbound bytes are a different fact from a busy bus:
+         * a card that has no work assigned sits behind traffic it does not
+         * wait for, and calling that "bytes" hid the imbalance. */
+        ds4_tl_lane idle, rest, tmp;
+        ds4_tl_lane_not(&idle, &t->tl.lane[lane], wall);
+        const int in_lane = di == 0 ? DS4_TL_DEV0_IN : DS4_TL_DEV1_IN;
+        ds4_tl_lane_and(&t->dev_idle[di][TL_IDLE_BYTES], &idle,
+                        &t->tl.lane[in_lane]);
+        ds4_tl_lane_sub(&rest, &idle, &t->dev_idle[di][TL_IDLE_BYTES]);
+        ds4_tl_lane_and(&t->dev_idle[di][TL_IDLE_BUS], &rest,
+                        &t->tl.lane[DS4_TL_XFER]);
+        ds4_tl_lane_sub(&tmp, &rest, &t->dev_idle[di][TL_IDLE_BUS]);
+        ds4_tl_lane_and(&t->dev_idle[di][TL_IDLE_PEER], &tmp,
+                        &t->tl.lane[peer]);
+        ds4_tl_lane_sub(&rest, &tmp, &t->dev_idle[di][TL_IDLE_PEER]);
+        ds4_tl_lane_and(&t->dev_idle[di][TL_IDLE_HOST], &rest,
+                        &t->tl.lane[DS4_TL_HOST]);
+        ds4_tl_lane_sub(&t->dev_idle[di][TL_IDLE_NONE], &rest,
+                        &t->dev_idle[di][TL_IDLE_HOST]);
+    }
 }
 
 /* Turn the open record's events into lanes. A stage event carries both halves
@@ -1991,40 +2043,45 @@ static void timeline_build(ds4_tui *t) {
             const uint32_t t1 = e->t_us;
             const uint32_t t0 = t1 > dur ? t1 - dur : 0;
             if (enc) ds4_tl_push(&t->tl, DS4_TL_HOST, t0, t0 + enc);
-            if (dur > enc) ds4_tl_push(&t->tl, tl_lane_for_category(cat, e->device),
-                                       t0 + enc, t1);
+            if (dur > enc)
+                ds4_tl_push(&t->tl, tl_lane_for_category(cat, e->device),
+                            t0 + enc, t1);
             break;
         }
         case DS4_PEV_XFER_EXPERT_START:
-            tl_pending_open(xfer, 64, e->t_us, e->layer, e->expert);
+            tl_pending_open(xfer, 64, e->t_us, e->layer, e->expert, e->device);
             break;
         case DS4_PEV_XFER_EXPERT_END: {
             const int slot = tl_pending_take(xfer, 64, e->layer, e->expert, 1);
-            if (slot >= 0) ds4_tl_push(&t->tl, DS4_TL_XFER,
-                                       xfer[slot].t_us, e->t_us);
+            if (slot >= 0) {
+                ds4_tl_push(&t->tl, DS4_TL_XFER, xfer[slot].t_us, e->t_us);
+                ds4_tl_push(&t->tl, xfer[slot].dev == 1 ? DS4_TL_DEV1_IN
+                                                        : DS4_TL_DEV0_IN,
+                            xfer[slot].t_us, e->t_us);
+            }
             break;
         }
         case DS4_PEV_XFER_ACT_START:
-            tl_pending_open(act, 8, e->t_us, e->device, 0);
+            tl_pending_open(act, 8, e->t_us, e->device, 0, e->device);
             break;
         case DS4_PEV_XFER_ACT_END: {
             const int slot = tl_pending_take(act, 8, 0, 0, 0);
-            if (slot >= 0 && act[slot].t_us != e->t_us)
+            if (slot >= 0 && act[slot].t_us != e->t_us) {
                 ds4_tl_push(&t->tl, DS4_TL_XFER, act[slot].t_us, e->t_us);
+                ds4_tl_push(&t->tl, act[slot].dev == 1 ? DS4_TL_DEV1_IN
+                                                       : DS4_TL_DEV0_IN,
+                            act[slot].t_us, e->t_us);
+            }
             break;
         }
         case DS4_PEV_COMPUTE_START:
-            tl_pending_open(comp, 8, e->t_us, e->device, 0);
+            tl_pending_open(comp, 8, e->t_us, e->device, 0, e->device);
             break;
         case DS4_PEV_COMPUTE_END: {
             const int slot = tl_pending_take(comp, 8, 0, 0, 0);
-            if (slot >= 0) {
-                /* The scope brackets a launch, so it is CPU work by definition;
-                 * keep it in the device lane it will feed only when it lasts
-                 * long enough to matter next to the launch windows. */
+            if (slot >= 0)
                 ds4_tl_push(&t->tl, e->device == 1 ? DS4_TL_DEV1 : DS4_TL_DEV0,
                             comp[slot].t_us, e->t_us);
-            }
             break;
         }
         default:
@@ -2050,17 +2107,19 @@ static void timeline_build(ds4_tui *t) {
     ds4_tl_carve(&t->tl, DS4_TL_WAIT, DS4_TL_DEV0);
     ds4_tl_carve(&t->tl, DS4_TL_WAIT, DS4_TL_DEV1);
     ds4_tl_normalize(&t->tl);
+    timeline_attribute(t);
     timeline_note_neighbours(t);
 }
 
 /* One glyph per column: four weights of the same bar. A column the lane does
  * not touch is a space, so a lane still reads as a bar chart rather than as
  * text, and its weight is the share of that column the lane was busy. */
-static void tl_paint_row(const ds4_tl *tl, int lane, int cols, char *out) {
+static void tl_paint_lane_row(const ds4_tl_lane *l, uint32_t v0, uint32_t v_us,
+                              int cols, char *out) {
     static const char *const lvl[4] = { " ", "\u2591", "\u2592", "\u2588" };
     unsigned char level[512];
     if (cols > 512) cols = 512;
-    ds4_tl_paint(tl, lane, cols, level);
+    ds4_tl_lane_paint(l, v0, v_us, cols, level);
     int w = 0;
     for (int c = 0; c < cols; c++) {
         const char *g = lvl[level[c] <= 3 ? level[c] : 3];
@@ -2094,13 +2153,25 @@ static void tl_axis_row(uint32_t v0_us, uint32_t v_us, int cols, int wide,
     }
 }
 
+/* A lane row: label, bar, and the lane's own time. `label` is pre-formatted so
+ * a device's cause rows can be indented under it. */
+static void tl_row(ds4_tui *t, tui_doc *d, int labelw, int cols,
+                   const char *label, const ds4_tl_lane *l, unsigned char style,
+                   int zoomed) {
+    char bar[512 * 3 + 1];
+    tl_paint_lane_row(l, t->tl.v0_us, t->tl.v_us ? t->tl.v_us : t->tl.wall_us,
+                      cols, bar);
+    doc_line(d, style, " %-*s %s %5.1fms%s", labelw, label, bar,
+             ds4_tl_lane_busy_us(l) / 1000.0, zoomed ? " all" : "");
+}
+
 static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
-    const int labelw = 6;
+    const int labelw = 11;          /* "gpu0  bytes" */
     const int suffix = 13;          /* "  999.9ms all" */
     int cols = width - labelw - suffix;
     if (cols < 8) cols = 8;
     if (cols > 500) cols = 500;
-    char bar[512 * 3 + 1], axis[512];
+    char axis[512];
     const uint32_t wall_us = t->tl_wall_us;
 
     if (t->detail_event_n == 0) {
@@ -2115,109 +2186,83 @@ static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
     }
 
     ds4_tl_set_view(&t->tl, t->tl_v0_us, t->tl_v_us);
-    const uint32_t v0 = t->tl.v0_us;
     const uint32_t v_us = t->tl.v_us ? t->tl.v_us : wall_us;
-    tl_axis_row(v0, v_us, cols, wide, axis);
+    const int zoomed = v_us < wall_us;
+    const double wall_ms = (double)wall_us / 1000.0;
+    tl_axis_row(t->tl.v0_us, v_us, cols, wide, axis);
     doc_line(d, ST_GRAY, "%*s %s  ms", labelw, "", axis);
 
-    for (int i = 0; i < TUI_TL_LANES; i++) {
-        const int lane = k_tl_lanes[i].lane;
-        if (ds4_tl_count(&t->tl, lane) == 0) continue;
-        tl_paint_row(&t->tl, lane, cols, bar);
-        const double ms = ds4_tl_lane_us(&t->tl, lane) / 1000.0;
-        /* Zoomed in, the bar is a slice but the number stays the lane's total
-         * for the token: say so, or the two read as the same measurement. */
-        doc_line(d, k_tl_lanes[i].style, " %-5s %s %5.1fms%s",
-                 k_tl_lanes[i].name, bar, ms,
-                 v_us < wall_us ? " all" : "");
+    /* CPU, then each device with the causes of its idleness, then the bus.
+     * Reading a device top-down answers "why was this card not working". */
+    for (int i = 0; i < (int)(sizeof(k_tl_lanes) / sizeof(k_tl_lanes[0])); i++) {
+        if (k_tl_lanes[i].lane != DS4_TL_HOST) continue;
+        if (ds4_tl_count(&t->tl, DS4_TL_HOST) == 0) continue;
+        tl_row(t, d, labelw, cols, k_tl_lanes[i].name,
+               &t->tl.lane[DS4_TL_HOST], k_tl_lanes[i].style, zoomed);
+    }
+    for (int di = 0; di < 2; di++) {
+        if (!t->dev_attr[di]) continue;
+        const int lane = di == 0 ? DS4_TL_DEV0 : DS4_TL_DEV1;
+        char label[32];
+        snprintf(label, sizeof(label), "gpu%d", di);
+        tl_row(t, d, labelw, cols, label, &t->tl.lane[lane],
+               di == 0 ? ST_GREEN : ST_MAGENTA, zoomed);
+        for (int c = 0; c < TL_IDLE_CAUSES; c++) {
+            if (ds4_tl_lane_busy_us(&t->dev_idle[di][c]) < 50.0) continue;
+            snprintf(label, sizeof(label), "  %s", k_tl_cause[c].name);
+            tl_row(t, d, labelw, cols, label, &t->dev_idle[di][c],
+                   k_tl_cause[c].style, zoomed);
+        }
+    }
+    for (int i = 0; i < (int)(sizeof(k_tl_lanes) / sizeof(k_tl_lanes[0])); i++) {
+        if (k_tl_lanes[i].lane != DS4_TL_XFER) continue;
+        if (ds4_tl_count(&t->tl, DS4_TL_XFER) == 0) continue;
+        tl_row(t, d, labelw, cols, k_tl_lanes[i].name,
+               &t->tl.lane[DS4_TL_XFER], k_tl_lanes[i].style, zoomed);
     }
 
-    /* Overlap first: it is the reason the lanes exist. Only pairs that share a
-     * column are worth a number, and the three largest keep the line short. */
-    const int pairs[][2] = {
-        { DS4_TL_XFER, DS4_TL_DEV0 }, { DS4_TL_XFER, DS4_TL_DEV1 },
-        { DS4_TL_XFER, DS4_TL_WAIT }, { DS4_TL_WAIT, DS4_TL_DEV0 },
-        { DS4_TL_WAIT, DS4_TL_DEV1 }, { DS4_TL_HOST, DS4_TL_DEV0 },
-        { DS4_TL_HOST, DS4_TL_DEV1 }, { DS4_TL_HOST, DS4_TL_XFER },
-        { DS4_TL_HOST, DS4_TL_WAIT }, { DS4_TL_DEV0, DS4_TL_DEV1 },
-        { -1, -1 },
-    };
-    double best[3] = { 0, 0, 0 };
-    int best_a[3] = { -1, -1, -1 }, best_b[3] = { -1, -1, -1 };
-    for (int i = 0; pairs[i][0] >= 0; i++) {
-        const int a = pairs[i][0], b = pairs[i][1];
-        if (ds4_tl_count(&t->tl, a) == 0 || ds4_tl_count(&t->tl, b) == 0) continue;
-        const double ms = ds4_tl_overlap_us(&t->tl, a, b) / 1000.0;
-        if (ms < 0.05) continue;
-        for (int k = 0; k < 3; k++) {
-            if (ms > best[k]) {
-                for (int j = 2; j > k; j--) {
-                    best[j] = best[j - 1];
-                    best_a[j] = best_a[j - 1];
-                    best_b[j] = best_b[j - 1];
-                }
-                best[k] = ms;
-                best_a[k] = a;
-                best_b[k] = b;
-                break;
-            }
-        }
-    }
-    {
-        tui_block *b = block_alloc(t, 1, 40, 0);
-        if (best_a[0] < 0) {
-            doc_line(&b->doc, ST_GRAY, " overlap: no two lanes share a column");
-        } else {
-            char line[200];
-            int w = 0;
-            for (int k = 0; k < 3 && best_a[k] >= 0; k++) {
-                const char *na = k_tl_lanes[0].name, *nb = k_tl_lanes[0].name;
-                for (int i = 0; i < TUI_TL_LANES; i++) {
-                    if (k_tl_lanes[i].lane == best_a[k]) na = k_tl_lanes[i].name;
-                    if (k_tl_lanes[i].lane == best_b[k]) nb = k_tl_lanes[i].name;
-                }
-                w += snprintf(line + w, sizeof(line) - (size_t)w, "%s%s/%s %.1f",
-                              k ? "  " : v_us < wall_us
-                                      ? " overlap (whole token): "
-                                      : " overlap: ", na, nb, best[k]);
-            }
-            doc_line(&b->doc, ST_GRAY, "%s ms", line);
-        }
-        const double covered = ds4_tl_union_us(&t->tl) / 1000.0;
-        const double wall_ms = (double)wall_us / 1000.0;
-        const double gap = wall_ms > covered ? wall_ms - covered : 0.0;
-        doc_line(&b->doc, ST_GRAY,
-                 " covered %.1f of %.1f ms (%.0f%%), %.1f ms not attributed to a"
-                 " stage", covered, wall_ms,
-                 wall_ms > 0 ? 100.0 * covered / wall_ms : 0.0, gap);
-        doc_blocks(t, d, 1, 40);
-    }
-    /* Device efficiency: the share of the record the devices spent doing work.
-     * Idle device time is the process' loss -- bytes that had not arrived yet,
-     * or a host thread that could not feed them -- so this is the number a
-     * change to streaming or scheduling has to move. */
+    /* The verdict in numbers: how much of the record the devices worked, and
+     * for what they were idle. */
     {
         const double busy_us = ds4_tl_lane_us(&t->tl, DS4_TL_DEV0) +
                                ds4_tl_lane_us(&t->tl, DS4_TL_DEV1) -
                                ds4_tl_overlap_us(&t->tl, DS4_TL_DEV0,
                                                  DS4_TL_DEV1);
-        const double wall_ms = (double)wall_us / 1000.0;
         const double busy_ms = busy_us / 1000.0;
         const double idle_ms = wall_ms > busy_ms ? wall_ms - busy_ms : 0.0;
-        if (ds4_tl_count(&t->tl, DS4_TL_DEV0) + ds4_tl_count(&t->tl, DS4_TL_DEV1) > 0)
-            doc_line(d, ST_GRAY,
-                     " device efficiency %.0f%%: busy %.1f ms, waiting %.1f of"
-                     " %.1f ms%s", wall_ms > 0 ? 100.0 * busy_ms / wall_ms : 0.0,
-                     busy_ms, idle_ms, wall_ms,
-                     v_us < wall_us ? " all" : "");
+        doc_line(d, ST_TITLE, " device efficiency %.0f%%: devices busy %.1f ms,"
+                 " idle %.1f of %.1f ms%s",
+                 wall_ms > 0 ? 100.0 * busy_ms / wall_ms : 0.0, busy_ms,
+                 idle_ms, wall_ms, zoomed ? " (whole token)" : "");
+        for (int di = 0; di < 2; di++) {
+            if (!t->dev_attr[di]) continue;
+            const double lane_ms =
+                ds4_tl_lane_us(&t->tl, di == 0 ? DS4_TL_DEV0 : DS4_TL_DEV1) / 1000.0;
+            const double idle = wall_ms > lane_ms ? wall_ms - lane_ms : 0.0;
+            char line[240];
+            int w = snprintf(line, sizeof(line), "  gpu%d idle %.1f ms:", di, idle);
+            for (int c = 0; c < TL_IDLE_CAUSES; c++) {
+                const double ms = ds4_tl_lane_busy_us(&t->dev_idle[di][c]) / 1000.0;
+                if (ms < 0.05) continue;
+                w += snprintf(line + w, sizeof(line) - (size_t)w, " %s %.1f (%.0f%%)",
+                              k_tl_cause[c].name, ms,
+                              idle > 0 ? 100.0 * ms / idle : 0.0);
+            }
+            doc_line(d, ST_GRAY, "%s", line);
+        }
+        const double covered = ds4_tl_union_us(&t->tl) / 1000.0;
+        doc_line(d, ST_GRAY,
+                 " covered %.1f of %.1f ms (%.0f%%) by a measurement", covered,
+                 wall_ms, wall_ms > 0 ? 100.0 * covered / wall_ms : 0.0);
     }
-    doc_line(d, ST_GRAY, " lanes: host=CPU launch, gpu*=device busy, xfer=bytes in"
-             " flight, wait=host blocked by a sync; each lane drops the time a"
-             " more specific lane already covers");
+    doc_line(d, ST_GRAY, " host=CPU launching, gpuN=device busy, gpuN causes=what"
+             " that card waited for while idle (bytes=its own data in flight,"
+             " bus=other traffic, host=CPU not ready, peer=other card busy),"
+             " xfer=all bytes in flight");
     doc_line(d, ST_GRAY, " bar weight is the lane's duty in the column:"
              " \u2591 <25%%, \u2592 25-75%%, \u2588 >75%%; %.1f-%.1f ms of %.1f",
-             (double)v0 / 1000.0, (double)(v0 + v_us) / 1000.0,
-             (double)wall_us / 1000.0);
+             (double)t->tl.v0_us / 1000.0,
+             (double)(t->tl.v0_us + v_us) / 1000.0, wall_ms);
     if (t->tl_note[0]) doc_line(d, ST_GRAY, "%s", t->tl_note);
     if (wide && t->detail_open_xfer)
         doc_line(d, ST_YELLOW,
@@ -2632,22 +2677,23 @@ static void build_help(ds4_tui *t) {
                  "show where a weight lived (source) and the device that ran it "
                  "(from -> to).");
         para_put(d, ST_GRAY,
-                 "The timeline is the same record as a picture: one row per lane "
-                 "on the record's own axis, so two rows filled at the same column "
-                 "are work that ran at the same time. host is the CPU encoding a "
-                 "stage, gpu* is a device window the host waited for, xfer is "
-                 "bytes in flight, wait is the host blocked in a stream sync. "
-                 "Shading is the lane's duty in the column (a whole-token view of "
-                 "3000 two-microsecond launches would otherwise be a solid bar). "
-                 "Each lane drops the time a more specific lane already covers, so "
-                 "a read that blocked the CPU is counted once; transfers that run "
-                 "beside the compute stay in both, because that overlap is the "
-                 "point. Device efficiency is the share of the record the "
-                 "devices spent working: the rest is device time lost to bytes "
-                 "that had not arrived, which is what a streaming or scheduling "
-                 "change has to move. Capture is on for this view and every "
-                 "stage boundary syncs, so the figure is a floor: without "
-                 "capture the device pipelines more work. t opens it full width, "
+                 "The timeline is the same record as a picture. host is the CPU "
+                 "launching a stage, gpuN is a device window the host waited "
+                 "for, xfer is bytes in flight. Each device's idle time is then "
+                 "split by what it waited for: bytes (its own data still in flight: "
+                 "bandwidth), bus (other traffic on the bus, so this card had no "
+                 "work while bytes moved), host (the CPU had not launched the next "
+                 "stage), peer (the other card was computing, so the work did not "
+                 "keep both busy), idle (nothing outstanding: sampling, gaps). "
+                 "Those five "
+                 "sum to the card's idle time, and device efficiency is the "
+                 "complement of it against the record wall. A CPU blocked inside "
+                 "a sync it just issued is overlap, not loss, so it is not a "
+                 "cause: what a faster token needs is the biggest cause to "
+                 "shrink. Capture is on for this view and every stage boundary "
+                 "syncs, so the figures are a floor; the device window also ends "
+                 "with any copy queued before it, which is why a transfer-bound "
+                 "token still shows device busy time. t opens it full width, "
                  "where +/- zoom to single stages and Left/Right pan.");
         break;
     case PV_DEVICES:
