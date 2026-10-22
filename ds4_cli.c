@@ -691,6 +691,14 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     bool have_greedy_next = false;
     int greedy_next = -1;
     const double t_decode0 = cli_now_sec();
+    /* DS4_DECODE_TRACE=1: split the generation wall time into the time spent
+     * inside session eval calls and everything else (sampling, emission). The
+     * per-stage DSpark timers only cover eval internals, so a gap here is wall
+     * time no other counter reports. */
+    const bool decode_trace = getenv("DS4_DECODE_TRACE") != NULL;
+    double eval_ms_total = 0.0;
+    int eval_calls = 0;
+    int mtp_gate_logged = 0;
     while (generated < max_tokens && !cli_interrupt_requested()) {
         int token;
         if (greedy_argmax && have_greedy_next) {
@@ -704,16 +712,28 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
         int toks[17];
         int ntok = 0;
+        if (getenv("DS4_MTP_STATS") && !mtp_gate_logged) {
+            mtp_gate_logged = 1;
+            fprintf(stderr, "ds4: mtp gate=%d\n",
+                    ds4_engine_mtp_draft_tokens(engine));
+        }
         if (ds4_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
             cli_dist_busy_set(cfg, true);
             cli_token_begin(engine, session, token);
+            const double eval_t0 = decode_trace ? cli_now_sec() : 0.0;
             ntok = ds4_session_eval_speculative(
                 session, token, max_tokens - generated,
                 ds4_token_eos(engine), cfg->gen.temperature, 0,
                 cfg->gen.top_p, cfg->gen.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
+            /* Diagnostic: one line per speculation cycle so the accepted
+             * prefix length can be histogrammed without changing decode. */
+            if (getenv("DS4_MTP_STATS"))
+                fprintf(stderr, "ds4: mtp cycle produced=%d\n", ntok);
+            if (decode_trace) eval_ms_total += (cli_now_sec() - eval_t0) * 1000.0;
+            eval_calls++;
             ds4_profiler_token_end(ntok > 0 ? (uint64_t)ntok : 1);
             cli_dist_busy_set(cfg, false);
             if (ntok < 0) {
@@ -730,7 +750,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
             cli_dist_busy_set(cfg, true);
             cli_token_begin(engine, session, token);
+            const double eval_t0 = decode_trace ? cli_now_sec() : 0.0;
             int eval_rc = ds4_session_eval(session, token, err, sizeof(err));
+            if (decode_trace) eval_ms_total += (cli_now_sec() - eval_t0) * 1000.0;
+            eval_calls++;
             ds4_profiler_token_end(1);
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
@@ -764,6 +787,18 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
+    if (decode_trace) {
+        const double wall_ms = decode_s * 1000.0;
+        fprintf(stderr,
+                "ds4: decode trace eval_calls=%d eval_ms=%.1f wall_ms=%.1f "
+                "outside_eval_ms=%.1f tokens=%d eval_ms_per_token=%.1f\n",
+                eval_calls,
+                eval_ms_total,
+                wall_ms,
+                wall_ms - eval_ms_total,
+                generated,
+                generated > 0 ? eval_ms_total / (double)generated : 0.0);
+    }
 
     ds4_session_free(session);
     return 0;
@@ -1754,6 +1789,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
                 cfg->gen.top_p, cfg->gen.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
+            if (getenv("DS4_MTP_STATS"))
+                fprintf(stderr, "ds4: mtp cycle produced=%d\n", ntok);
             ds4_profiler_token_end(ntok > 0 ? (uint64_t)ntok : 1);
             cli_dist_busy_set(cfg, false);
             if (g_tui) ds4_tui_breakpoint(g_tui, "decode token");

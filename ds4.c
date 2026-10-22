@@ -1664,6 +1664,57 @@ static void ds4_expert_profile_record(
     }
 }
 
+/* Per-token routed-expert trace (DS4_EXPERT_TRACE=<path>). The aggregate
+ * profiler above collapses a run into histograms, which cannot answer how far
+ * back in the token stream an expert has to be reused. This writes the raw
+ * sequence instead, one line per (decode token, layer):
+ *
+ *   tok <t> L<layer>: e0,e1,...   ->   "tok 12 L37:12,45,..."
+ *
+ * The hook sits in the decode router readback only, so prefill never appears.
+ * Token 0 is the first traced decode position; later tokens are the position
+ * delta, so distance in the trace is distance in the generated sequence. */
+static struct {
+    bool     init;
+    bool     active;
+    FILE    *fp;
+    uint32_t pos0;
+    bool     pos0_valid;
+} g_expert_trace;
+
+static bool ds4_expert_trace_active(void) {
+    if (!g_expert_trace.init) {
+        const char *path = getenv("DS4_EXPERT_TRACE");
+        g_expert_trace.init = true;
+        if (path && path[0]) {
+            g_expert_trace.fp = fopen(path, "w");
+            if (!g_expert_trace.fp) {
+                fprintf(stderr, "ds4: failed to open expert trace %s\n", path);
+            } else {
+                g_expert_trace.active = true;
+            }
+        }
+    }
+    return g_expert_trace.active;
+}
+
+static void ds4_expert_trace_record(
+        uint32_t       il,
+        uint32_t       pos,
+        const int32_t *selected) {
+    if (!g_expert_trace.active || !selected) return;
+    if (!g_expert_trace.pos0_valid) {
+        g_expert_trace.pos0 = pos;
+        g_expert_trace.pos0_valid = true;
+    }
+    FILE *fp = g_expert_trace.fp;
+    fprintf(fp, "tok %u L%u:", pos - g_expert_trace.pos0, il);
+    for (uint32_t slot = 0; slot < DS4_N_EXPERT_USED; slot++) {
+        fprintf(fp, "%s%d", slot ? "," : "", selected[slot]);
+    }
+    fputc('\n', fp);
+}
+
 /* Record one routed decision from a DSpark draft stage. Called once per draft
  * token and stage, so the histogram is keyed by (stage, expert) rather than
  * (layer, expert); stage ids would otherwise alias the target's first layers. */
@@ -5286,6 +5337,7 @@ static ds4_gpu_stream_expert_table graph_stream_expert_table_make(
     if (!model || !layer) return table;
     table.model_map = model->map;
     table.model_size = model->size;
+    table.fd = model->fd;
     table.layer = il;
     table.n_total_expert = DS4_N_EXPERT;
     table.gate_offset = layer->ffn_gate_exps ? layer->ffn_gate_exps->abs_offset : 0;
@@ -16814,6 +16866,15 @@ typedef struct {
     ds4_gpu_tensor *dspark_hc_mean_rows;
     ds4_gpu_tensor *dspark_target_hidden;
     ds4_gpu_tensor *dspark_target_hidden_batch;
+    /* Executor-tier mirrors of the capture. The base graph's layer kernels
+     * write the capture on the main tier; the draft block reads it on the
+     * executor tier. NULL when both are the same tier. */
+    ds4_gpu_tensor *dspark_target_hidden_exec;
+    ds4_gpu_tensor *dspark_target_hidden_batch_exec;
+    /* Draft-block logits. The verifier writes its rows into spec_logits on
+     * the head tier; the draft block owns its own rows on the executor tier
+     * so neither has to reach across. */
+    ds4_gpu_tensor *dspark_logits;
     ds4_gpu_tensor *dspark_stage0_packed;
     ds4_gpu_tensor *dspark_stage0_proj;
     ds4_gpu_tensor *dspark_main_x;
@@ -16959,6 +17020,11 @@ typedef struct {
     double decode_token_avg_sec;
     bool quality;
     bool mtp_enabled;
+    /* Set while the legacy MTP draft block is encoded through the base layer
+     * encoder. The base-model expert bank and the cache-tier offload hold base
+     * experts only, and their scratch/bank sizes do not describe this block, so
+     * those dispatches must stand down for the duration. */
+    bool support_block;
     /* Metal-only prefill helpers retained alongside the CUDA tiered workspace. */
     ds4_gpu_tensor *batch_q_half;
     ds4_gpu_tensor *prefill_seed_router_selected;
@@ -17319,7 +17385,10 @@ static bool metal_graph_set_active_tier_decode(ds4_gpu_graph *g, int tier) {
         return true;
     }
     if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
-    if (tier == g->active_tier) return true;
+    /* Re-assert the device even when the tier is unchanged: tier-scoped helpers
+     * elsewhere save and restore the CUDA device, so active_tier alone does not
+     * prove which device the thread has current. */
+    if (tier == g->active_tier) return ds4_gpu_set_current_device(tier) == 0;
     if (ds4_gpu_set_current_device(tier) != 0) return false;
     /* Boundary hop: copy cur_hc from source-tier to destination-tier slot. */
     if (g->active_tier >= 0) {
@@ -17345,7 +17414,10 @@ static bool metal_graph_set_active_tier_batch(ds4_gpu_graph *g, int tier, uint32
         return true;
     }
     if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
-    if (tier == g->active_tier) return true;
+    /* Re-assert the device even when the tier is unchanged: tier-scoped helpers
+     * elsewhere save and restore the CUDA device, so active_tier alone does not
+     * prove which device the thread has current. */
+    if (tier == g->active_tier) return ds4_gpu_set_current_device(tier) == 0;
     if (ds4_gpu_set_current_device(tier) != 0) return false;
     if (g->active_tier >= 0) {
         ds4_gpu_tensor *src = g->batch_cur_hc_by_tier[g->active_tier];
@@ -17366,7 +17438,10 @@ static bool metal_graph_set_active_tier_no_copy(ds4_gpu_graph *g, int tier) {
         return true;
     }
     if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
-    if (tier == g->active_tier) return true;
+    /* Re-assert the device even when the tier is unchanged: tier-scoped helpers
+     * elsewhere save and restore the CUDA device, so active_tier alone does not
+     * prove which device the thread has current. */
+    if (tier == g->active_tier) return ds4_gpu_set_current_device(tier) == 0;
     if (ds4_gpu_set_current_device(tier) != 0) return false;
     g->active_tier = tier;
     return true;
@@ -17614,6 +17689,9 @@ static void metal_graph_free(ds4_gpu_graph *g) {
     ds4_gpu_tensor_free(g->dspark_main_x);
     ds4_gpu_tensor_free(g->dspark_stage0_proj);
     ds4_gpu_tensor_free(g->dspark_stage0_packed);
+    ds4_gpu_tensor_free(g->dspark_logits);
+    ds4_gpu_tensor_free(g->dspark_target_hidden_batch_exec);
+    ds4_gpu_tensor_free(g->dspark_target_hidden_exec);
     ds4_gpu_tensor_free(g->dspark_target_hidden_batch);
     ds4_gpu_tensor_free(g->dspark_target_hidden);
     ds4_gpu_tensor_free(g->dspark_hc_mean_rows);
@@ -17738,6 +17816,107 @@ static bool metal_graph_apply_directional_steering_ffn(
     return metal_graph_apply_directional_steering(g, x, il, rows, g ? g->directional_steering_ffn_scale : 0.0f);
 }
 
+/* Draft-block state lives on the support model's executor tier. Kernels
+ * resolve weights by the tier of the output tensor, so state allocated on
+ * the tier that caches those weights is what keeps a draft step local; on
+ * tier 0 (no support cache installed) this is the legacy allocator. */
+static ds4_gpu_tensor *metal_graph_dspark_alloc(const ds4_gpu_graph *g,
+                                                uint64_t bytes) {
+    if (g->dspark_exec_tier > 0 && g->dspark_exec_tier < DS4_MAX_GPUS) {
+        return ds4_gpu_tensor_alloc_ptr_on(g->dspark_exec_tier, bytes);
+    }
+    return ds4_gpu_tensor_alloc(bytes);
+}
+
+/* The draft block reads the capture through these: on its own tier when the
+ * capture was mirrored there, otherwise in place on the main tier. */
+static ds4_gpu_tensor *metal_graph_dspark_hidden(const ds4_gpu_graph *g) {
+    return g->dspark_target_hidden_exec ? g->dspark_target_hidden_exec
+                                        : g->dspark_target_hidden;
+}
+
+static ds4_gpu_tensor *metal_graph_dspark_hidden_batch(const ds4_gpu_graph *g) {
+    return g->dspark_target_hidden_batch_exec ? g->dspark_target_hidden_batch_exec
+                                              : g->dspark_target_hidden_batch;
+}
+
+/* The draft block's logits rows: its own buffer on the support tier when the
+ * verifier's head tier differs, else the verifier's buffer in place. */
+static ds4_gpu_tensor *metal_graph_dspark_logits(const ds4_gpu_graph *g) {
+    return g->dspark_logits ? g->dspark_logits : g->spec_logits;
+}
+
+/* The base graph's layer kernels write the capture on the main tier; the
+ * draft block reads it on the support tier. Ferry the captured rows once per
+ * proposal — target_layer_count * n_embd floats per token, 48 KiB for the
+ * three target layers — rather than making either side reach across. Both are
+ * no-ops when the capture was not mirrored. */
+static bool metal_graph_dspark_sync_hidden(ds4_gpu_graph *g) {
+    if (!g || !g->dspark_target_hidden_exec) return true;
+    const uint64_t bytes =
+        (uint64_t)g->dspark_target_layer_count * DS4_N_EMBD * sizeof(float);
+    return ds4_gpu_tensor_bytes(g->dspark_target_hidden) >= bytes &&
+           ds4_gpu_tensor_copy_xdev(g->dspark_target_hidden_exec,
+                                    g->dspark_target_hidden,
+                                    bytes) != 0;
+}
+
+/* Single-row flavour of the batch capture. A verify batch captures every draft
+ * position, but the next proposal must start from the LAST ACCEPTED position —
+ * row (pos - batch_start - 1) — not from whatever the last single-token decode
+ * left in the one-row capture. Pull just that row of every slot onto the draft
+ * tier so main_x is conditioned on the accepted prefix. */
+static bool metal_graph_dspark_sync_hidden_row(ds4_gpu_graph *g,
+                                               uint32_t       row) {
+    if (!g || !g->dspark_target_hidden_batch) return false;
+    if (row >= g->prefill_cap) return false;
+    ds4_gpu_tensor *dst_all = metal_graph_dspark_hidden(g);
+    if (!dst_all) return false;
+    const uint64_t embd_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    if (ds4_gpu_tensor_bytes(dst_all) <
+        (uint64_t)g->dspark_target_layer_count * embd_bytes) {
+        return false;
+    }
+    const uint64_t row_off = (uint64_t)row * embd_bytes;
+    for (uint32_t slot = 0; slot < g->dspark_target_layer_count; slot++) {
+        const uint64_t src_off =
+            (uint64_t)slot * g->prefill_cap * embd_bytes + row_off;
+        ds4_gpu_tensor *src = ds4_gpu_tensor_view(
+                g->dspark_target_hidden_batch, src_off, embd_bytes);
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_view(
+                dst_all, (uint64_t)slot * embd_bytes, embd_bytes);
+        const bool slot_ok = src && dst &&
+                             ds4_gpu_tensor_copy_xdev(dst, src, embd_bytes) != 0;
+        ds4_gpu_tensor_free(dst);
+        ds4_gpu_tensor_free(src);
+        if (!slot_ok) return false;
+    }
+    return true;
+}
+
+/* Batch flavour: the capture is slot-major with a prefill_cap row stride, so
+ * only the n_tokens rows the pack kernel consumes travel. */
+static bool metal_graph_dspark_sync_hidden_batch(ds4_gpu_graph *g,
+                                                 uint32_t       n_tokens) {
+    if (!g || !g->dspark_target_hidden_batch_exec) return true;
+    if (n_tokens == 0 || n_tokens > g->prefill_cap) return false;
+    const uint64_t embd_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t row_bytes = (uint64_t)n_tokens * embd_bytes;
+    for (uint32_t slot = 0; slot < g->dspark_target_layer_count; slot++) {
+        const uint64_t off = (uint64_t)slot * g->prefill_cap * embd_bytes;
+        ds4_gpu_tensor *src = ds4_gpu_tensor_view(g->dspark_target_hidden_batch,
+                                                  off, row_bytes);
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_view(
+                g->dspark_target_hidden_batch_exec, off, row_bytes);
+        const bool ok = src && dst &&
+                        ds4_gpu_tensor_copy_xdev(dst, src, row_bytes) != 0;
+        ds4_gpu_tensor_free(dst);
+        ds4_gpu_tensor_free(src);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static bool metal_graph_configure_dspark_capture(
         ds4_gpu_graph            *g,
         const ds4_dspark_weights *dw) {
@@ -17748,6 +17927,7 @@ static bool metal_graph_configure_dspark_capture(
         return false;
     }
 
+    /* Capture side: written by the base graph on the main tier. */
     g->dspark_hc_mean_weights =
         ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC * sizeof(float));
     g->dspark_hc_mean_rows =
@@ -17760,16 +17940,25 @@ static bool metal_graph_configure_dspark_capture(
         ds4_gpu_tensor_alloc((uint64_t)dw->target_layer_count *
                              g->prefill_cap *
                              DS4_N_EMBD * sizeof(float));
+    if (g->dspark_exec_tier > 0) {
+        g->dspark_target_hidden_exec =
+            metal_graph_dspark_alloc(g, (uint64_t)dw->target_layer_count *
+                                        DS4_N_EMBD * sizeof(float));
+        g->dspark_target_hidden_batch_exec =
+            metal_graph_dspark_alloc(g, (uint64_t)dw->target_layer_count *
+                                        g->prefill_cap *
+                                        DS4_N_EMBD * sizeof(float));
+    }
     if (dw->block_size != 0 && dw->block_size <= DS4_DSPARK_MAX_BLOCK_SIZE) {
         g->dspark_stage0_packed =
-            ds4_gpu_tensor_alloc(((uint64_t)dw->block_size + 1u) *
-                                 dw->target_layer_count *
-                                 DS4_N_EMBD * sizeof(float));
+            metal_graph_dspark_alloc(g, ((uint64_t)dw->block_size + 1u) *
+                                        dw->target_layer_count *
+                                        DS4_N_EMBD * sizeof(float));
     }
     g->dspark_stage0_proj =
-        ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+        metal_graph_dspark_alloc(g, (uint64_t)DS4_N_EMBD * sizeof(float));
     g->dspark_main_x =
-        ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+        metal_graph_dspark_alloc(g, (uint64_t)DS4_N_EMBD * sizeof(float));
     if (!g->dspark_hc_mean_weights || !g->dspark_hc_mean_rows ||
         !g->dspark_target_hidden || !g->dspark_target_hidden_batch ||
         !g->dspark_stage0_proj || !g->dspark_main_x) {
@@ -17778,20 +17967,20 @@ static bool metal_graph_configure_dspark_capture(
     if (dw->block_size != 0 && dw->block_size <= DS4_DSPARK_MAX_BLOCK_SIZE) {
         const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
         g->dspark_draft_tokens =
-            ds4_gpu_tensor_alloc((uint64_t)dw->block_size * sizeof(int32_t));
+            metal_graph_dspark_alloc(g, (uint64_t)dw->block_size * sizeof(int32_t));
         g->dspark_draft_hc =
-            ds4_gpu_tensor_alloc((uint64_t)dw->block_size * hc_dim * sizeof(float));
+            metal_graph_dspark_alloc(g, (uint64_t)dw->block_size * hc_dim * sizeof(float));
         g->dspark_target_hc =
-            ds4_gpu_tensor_alloc(hc_dim * sizeof(float));
+            metal_graph_dspark_alloc(g, hc_dim * sizeof(float));
         g->dspark_stage_input_hc =
-            ds4_gpu_tensor_alloc((uint64_t)(dw->block_size + 1u) *
-                                 hc_dim * sizeof(float));
+            metal_graph_dspark_alloc(g, (uint64_t)(dw->block_size + 1u) *
+                                     hc_dim * sizeof(float));
         g->dspark_stage_output_hc =
-            ds4_gpu_tensor_alloc((uint64_t)dw->block_size *
-                                 hc_dim * sizeof(float));
+            metal_graph_dspark_alloc(g, (uint64_t)dw->block_size *
+                                     hc_dim * sizeof(float));
         g->dspark_position_ids =
-            ds4_gpu_tensor_alloc((uint64_t)(dw->block_size + 1u) *
-                                 sizeof(int32_t));
+            metal_graph_dspark_alloc(g, (uint64_t)(dw->block_size + 1u) *
+                                     sizeof(int32_t));
         if (!g->dspark_draft_tokens || !g->dspark_draft_hc ||
             !g->dspark_target_hc || !g->dspark_stage_input_hc ||
             !g->dspark_stage_output_hc || !g->dspark_position_ids) {
@@ -17800,8 +17989,8 @@ static bool metal_graph_configure_dspark_capture(
         if (dw->n_stages != 0 && g->raw_cap != 0) {
             for (uint32_t stage = 0; stage < dw->n_stages; stage++) {
                 g->dspark_raw_cache[stage] =
-                    ds4_gpu_tensor_alloc((uint64_t)g->raw_cap *
-                                         DS4_N_HEAD_DIM * sizeof(float));
+                    metal_graph_dspark_alloc(g, (uint64_t)g->raw_cap *
+                                             DS4_N_HEAD_DIM * sizeof(float));
                 if (!g->dspark_raw_cache[stage]) return false;
             }
             g->dspark_cache_cap = g->raw_cap;
@@ -18778,6 +18967,12 @@ static bool metal_graph_alloc_raw_cap(
             if (p >= 0 && p < DS4_MAX_GPUS) used_tier[p] = true;
         }
     }
+    /* The draft block runs on the support tier with that tier active, so it
+     * needs its own Class P scratch there: the seed pass feeds it the whole
+     * captured prefill batch, the rest of the block only the draft rows. */
+    if (g->dspark_exec_tier > 0 && g->dspark_exec_tier < DS4_MAX_GPUS) {
+        used_tier[g->dspark_exec_tier] = true;
+    }
     if (g->cuda_tp_decode) {
         const int half = g_n_gpus / 2;
         for (int t = half; t < g_n_gpus; t++) {
@@ -19052,12 +19247,22 @@ static bool metal_graph_alloc_raw_cap(
         g->mtp_n_raw = 0;
     }
     if (enable_spec_logits) {
+        /* The verifier writes its rows where the output head runs — the head
+         * tier, which is also the support tier whenever a support cache was
+         * installed on the head (multi-tier). SSD streaming splits the two:
+         * the verifier stays on the main tier while the draft block owns its
+         * rows on the support tier. */
         const int spec_tier =
-            g->dspark_exec_tier > 0 && g->dspark_exec_tier < DS4_MAX_GPUS
-                ? g->dspark_exec_tier : 0;
+            g->head_tier > 0 && g->head_tier < DS4_MAX_GPUS ? g->head_tier : 0;
         g->spec_logits = spec_tier
             ? ds4_gpu_tensor_alloc_ptr_on(spec_tier, (uint64_t)16 * DS4_N_VOCAB * sizeof(float))
             : ds4_gpu_tensor_alloc((uint64_t)16 * DS4_N_VOCAB * sizeof(float));
+        if (g->dspark_exec_tier > 0 && g->dspark_exec_tier < DS4_MAX_GPUS &&
+            g->dspark_exec_tier != spec_tier) {
+            g->dspark_logits =
+                ds4_gpu_tensor_alloc_ptr_on(g->dspark_exec_tier,
+                                            (uint64_t)16 * DS4_N_VOCAB * sizeof(float));
+        }
     }
 
     /* Class E — emb_tier captured from placement[0] (or 0 in
@@ -23161,7 +23366,11 @@ static bool metal_graph_gpu_tier_offload(ds4_gpu_graph *g,
         ds4_gpu_routed_moe_owned_sum_tensor(
             g_gpu_tier_out, g_gpu_tier_down, g_gpu_tier_sel,
             (uint32_t)out_dim, DS4_N_EXPERT_USED, 0u, g_gpu_tier_count_cur) != 0;
-    (void)ds4_gpu_set_current_device(0);
+    /* Restore the device the active tier implies. Forcing device 0 here would
+     * leave the CUDA device and active_tier out of sync whenever a support-tier
+     * block (DSpark capture/seed) owns the graph at this moment; its later
+     * kernels and scratch would then be issued on the wrong device. */
+    (void)ds4_gpu_set_current_device(g->active_tier > 0 ? g->active_tier : 0);
     if (!computed) {
         /* Undo the skip so tier 0 streams these experts instead. */
         ds4_gpu_stream_expert_cache_set_cpu_experts(NULL, 0);
@@ -23411,7 +23620,10 @@ static bool metal_graph_decode_cuda_selected_load(
                                   il < DS4_N_HASH_LAYER);
     }
 
-    if (ok && g_gpu_tier_experts > 0) {
+    /* A support block's routed experts are not in the base-model bank: its
+     * weights come from a different GGUF and the bank's size class is the base
+     * model's. Stream them and let the stream cache do the admission. */
+    if (ok && g_gpu_tier_experts > 0 && !g->support_block) {
         ok = metal_graph_gpu_tier_offload(g, model, layer, il, selected_ids,
                                           gate_expert_bytes, down_expert_bytes);
     }
@@ -23419,7 +23631,8 @@ static bool metal_graph_decode_cuda_selected_load(
      * may own a layer's selection. Cache-tier takes priority when it computed
      * something; otherwise fall through to the CPU path if enabled. */
     const uint32_t cpu_n =
-        g_gpu_tier_pending ? 0 : metal_graph_cpu_expert_offload_count();
+        (g_gpu_tier_pending || g->support_block)
+            ? 0 : metal_graph_cpu_expert_offload_count();
     if (ok && cpu_n != 0) {
         float cpw[DS4_MAX_EXPERT_USED] = {0};
         ok = ds4_gpu_tensor_read(metal_graph_router_weights(g), 0, cpw,
@@ -23430,12 +23643,16 @@ static bool metal_graph_decode_cuda_selected_load(
     }
 
     if (ok) {
-        const ds4_gpu_stream_expert_table table =
+        ds4_gpu_stream_expert_table table =
             graph_stream_expert_table_make(model,
                                            layer,
                                            il,
                                            gate_expert_bytes,
                                            down_expert_bytes);
+        /* A support block reuses the base model's layer numbering, but its
+         * experts are a different set: key its admission under its own names
+         * so a cached expert cannot be served to the other model. */
+        if (g->support_block) table.layer += DS4_N_LAYER;
         ok = ds4_gpu_stream_expert_cache_begin_selected_load(
                     &table,
                     selected_ids,
@@ -23523,12 +23740,13 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_load(
         }
     }
     if (ok) {
-        const ds4_gpu_stream_expert_table table =
+        ds4_gpu_stream_expert_table table =
             graph_stream_expert_table_make(model,
                                            layer,
                                            il,
                                            gate_expert_bytes,
                                            down_expert_bytes);
+        if (g->support_block) table.layer += DS4_N_LAYER;
         ok = ds4_gpu_stream_expert_cache_prepare_selected_batch(
                     &table,
                     selected_ids,
@@ -23977,7 +24195,8 @@ static bool metal_graph_profile_router_selection(
         uint32_t                  il,
         uint32_t                  pos) {
     const bool prof_trace = ds4_profiler_record_enabled() && g && !g->ssd_streaming;
-    if (!g_expert_profile.active && !prof_trace) return true;
+    const bool expert_trace = ds4_expert_trace_active();
+    if (!g_expert_profile.active && !prof_trace && !expert_trace) return true;
     if (!g || !layer || !metal_graph_router_selected(g) || !metal_graph_router_weights(g)) return false;
 
     if (ds4_gpu_end_commands() == 0) {
@@ -24018,6 +24237,7 @@ static bool metal_graph_profile_router_selection(
                                       DS4_PTRACE_SRC_POOL, tier, tier, 0);
         }
     }
+    if (expert_trace) ds4_expert_trace_record(il, pos, selected);
     if (g_expert_profile.active) {
         ds4_expert_profile_record(il,
                                   pos,
@@ -29688,6 +29908,17 @@ static bool metal_graph_dspark_cache_set_window(ds4_gpu_graph *g,
     return true;
 }
 
+/* DS4_DSPARK_WINDOW: tokens of drafter context to attend to (0 = unbounded).
+ * Diagnostic while the default is evaluated. */
+static uint32_t ds4_dspark_window_tokens(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DS4_DSPARK_WINDOW");
+        cached = env && env[0] ? (int)strtoul(env, NULL, 10) : 0;
+    }
+    return (uint32_t)cached;
+}
+
 static bool metal_graph_dspark_cache_crop_to_prefix(ds4_gpu_graph *g,
                                                     uint32_t       prefix_len) {
     if (!g) return false;
@@ -29701,6 +29932,17 @@ static bool metal_graph_dspark_cache_crop_to_prefix(ds4_gpu_graph *g,
         return true;
     }
     g->dspark_cache_len = prefix_len - start;
+    /* The draft block only needs recent context: the target's captured hidden
+     * states already carry the long range, so the attended window does not have
+     * to grow with the conversation. Without a bound the proposal cost grows
+     * with the token position (37 ms at position 60, 86 ms at 300). */
+    const uint32_t window = ds4_dspark_window_tokens();
+    if (window != 0 && g->dspark_cache_len > window) {
+        const uint32_t drop = g->dspark_cache_len - window;
+        g->dspark_cache_start += drop;
+        g->dspark_cache_token_start += drop;
+        g->dspark_cache_len = window;
+    }
     return true;
 }
 
@@ -32785,7 +33027,8 @@ static bool metal_graph_encode_layer_ffn_batch(
         uint32_t                pos0,
         uint32_t                n_tokens,
         ds4_decode_item         *decode_items,
-        int                     decode_count) {
+        int                     decode_count,
+        bool                    resident_moe) {
     if (n_tokens == 0 || n_tokens > g->prefill_cap) return false;
     if (decode_count < 0 ||
         (decode_count > 0 &&
@@ -33288,7 +33531,7 @@ static bool metal_graph_encode_layer_ffn_batch(
                                                il,
                                                n_tokens,
                                                &g->batch_routed_mid_is_f16,
-                                               false) != 0;
+                                               resident_moe) != 0;
     }
     if (ok && tp_split_batch_moe && !cuda_tp_owned_batch_moe) {
         ok = ds4_gpu_tp_batch_gate_encode(il, n_tokens) != 0;
@@ -33460,7 +33703,7 @@ static bool metal_graph_encode_layer_batch(
     }
     if (ok) {
         ok = metal_graph_encode_layer_ffn_batch(g, model, layer, il, pos0,
-                                                 n_tokens, NULL, 0);
+                                                 n_tokens, NULL, 0, false);
         if (!ok) {
             fprintf(stderr, "ds4: gpu layer %u ffn batch encode failed\n", il);
         }
@@ -34555,7 +34798,7 @@ static bool dspark_stage0_weights_ready(
         const ds4_dspark_weights *dw) {
     if (!g || !dw || dw->n_stages == 0 || dw->target_layer_count == 0 ||
         dw->target_layer_count != g->dspark_target_layer_count ||
-        !g->dspark_target_hidden || !g->dspark_stage0_proj ||
+        !metal_graph_dspark_hidden(g) || !g->dspark_stage0_proj ||
         !g->dspark_main_x) {
         return false;
     }
@@ -34586,13 +34829,14 @@ static bool metal_graph_eval_dspark_stage0(
     const ds4_dspark_stage_weights *stage0 = &dw->stage[0];
     const uint64_t in_dim = (uint64_t)dw->target_layer_count * DS4_N_EMBD;
     bool ok = ds4_gpu_begin_commands() != 0;
+    if (ok) ok = metal_graph_dspark_sync_hidden(g);
     if (ok) {
         ok = metal_graph_matmul_plain_tensor(g->dspark_stage0_proj,
                                              dspark_model,
                                              stage0->main_proj,
                                              in_dim,
                                              DS4_N_EMBD,
-                                             g->dspark_target_hidden,
+                                             metal_graph_dspark_hidden(g),
                                              1);
     }
     if (ok) {
@@ -34616,7 +34860,7 @@ static bool dspark_stage0_batch_ready(
     if (!dspark_stage0_weights_ready(g, dw) ||
         n_tokens == 0 ||
         n_tokens > g->prefill_cap ||
-        !g->dspark_target_hidden_batch ||
+        !metal_graph_dspark_hidden_batch(g) ||
         !metal_graph_batch_ffn_cur(g) ||
         !metal_graph_batch_ffn_norm(g) ||
         !metal_graph_batch_cur_hc(g)) {
@@ -34650,7 +34894,7 @@ static bool metal_graph_pack_dspark_target_hidden_batch(
         return false;
     }
     return ds4_gpu_pack_slot_rows_f32_tensor(packed,
-                                             g->dspark_target_hidden_batch,
+                                             metal_graph_dspark_hidden_batch(g),
                                              n_tokens,
                                              DS4_N_EMBD,
                                              dw->target_layer_count,
@@ -34677,12 +34921,16 @@ static bool metal_graph_eval_dspark_stage0_batch(
         ds4_gpu_tensor_bytes(g->dspark_stage0_packed) >= packed_bytes) {
         packed = g->dspark_stage0_packed;
     } else {
-        packed = ds4_gpu_tensor_alloc(packed_bytes);
+        /* The seed pass packs the whole captured prefill batch, past what the
+         * per-block buffer holds: the scratch must still land on the tier the
+         * pack kernel runs on, not on the primary. */
+        packed = metal_graph_dspark_alloc(g, packed_bytes);
         packed_owned = true;
     }
     if (!packed) return false;
 
-    bool ok = metal_graph_pack_dspark_target_hidden_batch(g, dw, packed, n_tokens);
+    bool ok = metal_graph_dspark_sync_hidden_batch(g, n_tokens) &&
+              metal_graph_pack_dspark_target_hidden_batch(g, dw, packed, n_tokens);
     if (ok && !commands_open) ok = ds4_gpu_begin_commands() != 0;
     if (ok) {
         ok = metal_graph_matmul_plain_tensor(metal_graph_batch_ffn_cur(g),
@@ -34964,6 +35212,7 @@ static bool metal_graph_prepare_dspark_stage0_setup_block(
                                        sizeof(positions[0])) != 0;
     const double pp_t1 = prop_profile ? now_sec() : 0.0;
     if (ok) ok = ds4_gpu_begin_commands() != 0;
+    if (ok) ok = metal_graph_dspark_sync_hidden(g);
     const double pp_t2 = prop_profile ? now_sec() : 0.0;
     if (ok) {
         ok = metal_graph_matmul_plain_tensor(g->dspark_stage0_proj,
@@ -34971,7 +35220,7 @@ static bool metal_graph_prepare_dspark_stage0_setup_block(
                                              stage0->main_proj,
                                              in_dim,
                                              DS4_N_EMBD,
-                                             g->dspark_target_hidden,
+                                             metal_graph_dspark_hidden(g),
                                              1);
     }
     if (ok) {
@@ -35771,6 +36020,9 @@ static bool metal_graph_eval_dspark_stage_block(
                                                  DS4_N_HC) != 0;
     DS4_DSPARK_PROFILE_STAGE("attn_output_hc");
 
+    /* The support tier holds the draft stages' experts in its selective cache
+     * (the streamed pool cannot serve a block that computes there), so the MoE
+     * indexes those resident tensors instead of streaming slots. */
     if (ok) ok = metal_graph_encode_layer_ffn_batch(g,
                                                      dspark_model,
                                                      block,
@@ -35778,7 +36030,8 @@ static bool metal_graph_eval_dspark_stage_block(
                                                      pos,
                                                      draft,
                                                      NULL,
-                                                     0);
+                                                     0,
+                                                     true);
     DS4_DSPARK_PROFILE_STAGE("ffn");
     if (ok &&
         !prepare_next_stage_input &&
@@ -35896,10 +36149,19 @@ static bool metal_graph_eval_dspark_stage_chain(
         if (!dspark_stage_block_ready(g, dw, stage)) return false;
     }
 
+    /* The stages' tensors — and the resident MoE that computes them — live on
+     * the support tier, so make that tier and its CUDA device current for the
+     * whole chain. The caller's tier is restored on the way out: the base
+     * decode continues on the coordinator right after a proposal. */
+    const int saved_tier = g->active_tier;
+    if (!metal_graph_set_active_tier_no_copy(g, g->dspark_exec_tier)) return false;
+
     /* Keep the draft stages' hottest experts warm in the same streaming pool
-     * as the target. Done once, outside any command batch, on first use. */
+     * as the target. Done once, outside any command batch, on first use. A
+     * support tier holds these experts resident instead, where the primary's
+     * pool cannot serve them, so seeding would only evict target experts. */
     if (g->ssd_streaming && !g->ssd_streaming_cold &&
-        !g->dspark_hotlist_seeded) {
+        g->dspark_exec_tier <= 0 && !g->dspark_hotlist_seeded) {
         g->dspark_hotlist_seeded = true;
         if (!metal_graph_seed_dspark_expert_hotlist(dspark_model, dw)) {
             return false;
@@ -35965,12 +36227,17 @@ static bool metal_graph_eval_dspark_stage_chain(
     g->tp_batch_rows = saved_tp_batch_rows;
     if (!ok) {
         (void)ds4_gpu_synchronize();
+        (void)metal_graph_set_active_tier_no_copy(g, saved_tier);
         return false;
     }
     if (align_rocm) {
         /* Draft rows remain temporary; only the committed target feature joins the history. */
-        return metal_graph_dspark_cache_merge_target_range(g, feature_pos, 1u);
+        const bool merged =
+            metal_graph_dspark_cache_merge_target_range(g, feature_pos, 1u);
+        (void)metal_graph_set_active_tier_no_copy(g, saved_tier);
+        return merged;
     }
+    (void)metal_graph_set_active_tier_no_copy(g, saved_tier);
     return true;
 }
 
@@ -35994,6 +36261,11 @@ static bool metal_graph_dspark_ring_maintain(
         if (!dspark_stage_block_ready(g, dw, stage)) return false;
     }
 
+    /* Same support-tier scope as the stage chain: the ring rows are written
+     * into that tier's caches with that tier's weights. */
+    const int saved_tier = g->active_tier;
+    if (!metal_graph_set_active_tier_no_copy(g, g->dspark_exec_tier)) return false;
+
     const ds4_dspark_stage_weights *stage0 = &dw->stage[0];
     const uint64_t in_dim = (uint64_t)dw->target_layer_count * DS4_N_EMBD;
     ds4_gpu_tensor *kv_raw_view =
@@ -36005,13 +36277,14 @@ static bool metal_graph_dspark_ring_maintain(
                             0,
                             (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
     bool ok = kv_raw_view && kv_view && ds4_gpu_begin_commands() != 0;
+    if (ok) ok = metal_graph_dspark_sync_hidden(g);
     if (ok) {
         ok = metal_graph_matmul_plain_tensor(g->dspark_stage0_proj,
                                              dspark_model,
                                              stage0->main_proj,
                                              in_dim,
                                              DS4_N_EMBD,
-                                             g->dspark_target_hidden,
+                                             metal_graph_dspark_hidden(g),
                                              1);
     }
     if (ok) {
@@ -36076,6 +36349,7 @@ static bool metal_graph_dspark_ring_maintain(
     } else if (ok) {
         (void)metal_graph_dspark_cache_claim_appended_row(g, pos);
     }
+    (void)metal_graph_set_active_tier_no_copy(g, saved_tier);
     return ok;
 }
 
@@ -36104,7 +36378,7 @@ static bool dspark_final_head_ready(
         !metal_graph_batch_flat_hc(g) ||
         !metal_graph_batch_ffn_cur(g) ||
         !metal_graph_batch_ffn_norm(g) ||
-        !g->spec_logits) {
+        !metal_graph_dspark_logits(g)) {
         return false;
     }
 
@@ -36151,7 +36425,7 @@ static bool dspark_final_head_ready(
                draft * DS4_N_EMBD * sizeof(float) &&
            ds4_gpu_tensor_bytes(metal_graph_batch_ffn_norm(g)) >=
                draft * DS4_N_EMBD * sizeof(float) &&
-           ds4_gpu_tensor_bytes(g->spec_logits) >=
+           ds4_gpu_tensor_bytes(metal_graph_dspark_logits(g)) >=
                draft * vocab_dim * sizeof(float);
 }
 
@@ -36192,7 +36466,7 @@ static bool metal_graph_eval_dspark_base_logits(
                             0,
                             (uint64_t)draft * DS4_N_EMBD * sizeof(float));
     ds4_gpu_tensor *logits =
-        ds4_gpu_tensor_view(g->spec_logits,
+        ds4_gpu_tensor_view(metal_graph_dspark_logits(g),
                             0,
                             (uint64_t)draft * vocab_dim * sizeof(float));
 
@@ -36384,10 +36658,10 @@ static bool metal_graph_eval_dspark_base_logits_from_hidden(
         base_weights->output->dim[0] != DS4_N_EMBD ||
         base_weights->output->dim[1] != DS4_N_VOCAB ||
         !metal_graph_batch_ffn_norm(g) ||
-        !g->spec_logits ||
+        !metal_graph_dspark_logits(g) ||
         ds4_gpu_tensor_bytes(metal_graph_batch_ffn_norm(g)) <
             (uint64_t)dw->block_size * DS4_N_EMBD * sizeof(float) ||
-        ds4_gpu_tensor_bytes(g->spec_logits) <
+        ds4_gpu_tensor_bytes(metal_graph_dspark_logits(g)) <
             (uint64_t)dw->block_size * DS4_N_VOCAB * sizeof(float)) {
         return false;
     }
@@ -36398,7 +36672,7 @@ static bool metal_graph_eval_dspark_base_logits_from_hidden(
                             (uint64_t)dw->block_size *
                                 DS4_N_EMBD * sizeof(float));
     ds4_gpu_tensor *logits =
-        ds4_gpu_tensor_view(g->spec_logits,
+        ds4_gpu_tensor_view(metal_graph_dspark_logits(g),
                             0,
                             (uint64_t)dw->block_size *
                                 DS4_N_VOCAB * sizeof(float));
@@ -36654,7 +36928,7 @@ static bool dspark_apply_markov_greedy_gpu_runtime(
         int32_t                   proposal[DS4_DSPARK_MAX_BLOCK_SIZE],
         uint32_t                 *proposal_len) {
     if (proposal_len) *proposal_len = 0;
-    if (!g || !g->spec_logits || !g->dspark_draft_tokens ||
+    if (!g || !metal_graph_dspark_logits(g) || !g->dspark_draft_tokens ||
         !dspark_model || !dw || !proposal ||
         first_prev_token < 0 ||
         (uint32_t)first_prev_token >= DS4_N_VOCAB ||
@@ -36677,7 +36951,7 @@ static bool dspark_apply_markov_greedy_gpu_runtime(
             draft_cap : dw->block_size;
     for (uint32_t draft = 0; draft < draft_count; draft++) {
         ds4_gpu_tensor *row_view =
-            ds4_gpu_tensor_view(g->spec_logits,
+            ds4_gpu_tensor_view(metal_graph_dspark_logits(g),
                                 (uint64_t)draft * logits_bytes,
                                 logits_bytes);
         uint64_t gpu_key = 0;
@@ -36832,6 +37106,77 @@ static bool dspark_eval_confidence_probe(
     return true;
 }
 
+/* DS4_DSPARK_RANK_PROBE=1: record where the target's own token ranked in the
+ * drafter's distribution at the first rejected position. That number decides
+ * whether a verification tree could ever pay: a branch costs a verify row, so
+ * it only pays when the target's token sits inside the drafter's top few. The
+ * accept rate alone cannot answer that question. */
+#define DS4_DSPARK_PROBE_TOPK 8
+static uint32_t g_dspark_probe_topk[DS4_DSPARK_MAX_BLOCK_SIZE + 1u]
+                                    [DS4_DSPARK_PROBE_TOPK];
+static uint32_t g_dspark_probe_rows;
+static uint64_t g_dspark_probe_hist[DS4_DSPARK_PROBE_TOPK + 1u];
+
+static bool dspark_rank_probe_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("DS4_DSPARK_RANK_PROBE") != NULL;
+    return cached != 0;
+}
+
+static void dspark_rank_probe_store(uint32_t row, const float *logits) {
+    if (!dspark_rank_probe_enabled() || !logits ||
+        row > (uint32_t)DS4_DSPARK_MAX_BLOCK_SIZE) {
+        return;
+    }
+    float best[DS4_DSPARK_PROBE_TOPK];
+    uint32_t ids[DS4_DSPARK_PROBE_TOPK];
+    uint32_t n = 0;
+    for (uint32_t v = 0; v < (uint32_t)DS4_N_VOCAB; v++) {
+        const float x = logits[v];
+        if (n == DS4_DSPARK_PROBE_TOPK && x <= best[n - 1u]) continue;
+        uint32_t at = n < DS4_DSPARK_PROBE_TOPK ? n++ : DS4_DSPARK_PROBE_TOPK - 1u;
+        while (at > 0 && best[at - 1u] < x) {
+            best[at] = best[at - 1u];
+            ids[at] = ids[at - 1u];
+            at--;
+        }
+        best[at] = x;
+        ids[at] = v;
+    }
+    if (row == 0) g_dspark_probe_rows = 0;   /* a new proposal starts */
+    for (uint32_t k = 0; k < DS4_DSPARK_PROBE_TOPK; k++) {
+        g_dspark_probe_topk[row][k] = k < n ? ids[k] : UINT32_MAX;
+    }
+    if (row + 1u > g_dspark_probe_rows) g_dspark_probe_rows = row + 1u;
+}
+
+/* One sample per proposal: the first position the target rejected. */
+static void dspark_rank_probe_note(uint32_t row, int target_token) {
+    if (!dspark_rank_probe_enabled() || target_token < 0 ||
+        row >= g_dspark_probe_rows) {
+        return;
+    }
+    uint32_t rank = DS4_DSPARK_PROBE_TOPK;
+    for (uint32_t k = 0; k < DS4_DSPARK_PROBE_TOPK; k++) {
+        if (g_dspark_probe_topk[row][k] == (uint32_t)target_token) {
+            rank = k;
+            break;
+        }
+    }
+    g_dspark_probe_hist[rank]++;
+    g_dspark_probe_rows = 0;
+}
+
+static void dspark_rank_probe_report(void) {
+    if (!dspark_rank_probe_enabled()) return;
+    fprintf(stderr, "ds4: DSpark rank probe first-reject rank (0=top1):");
+    for (uint32_t k = 0; k <= DS4_DSPARK_PROBE_TOPK; k++) {
+        if (g_dspark_probe_hist[k] == 0) continue;
+        fprintf(stderr, " %u:%llu", k, (unsigned long long)g_dspark_probe_hist[k]);
+    }
+    fprintf(stderr, "\n");
+}
+
 static bool dspark_apply_markov_confidence_lazy_runtime(
         ds4_gpu_graph          *g,
         const ds4_model        *dspark_model,
@@ -36853,7 +37198,7 @@ static bool dspark_apply_markov_confidence_lazy_runtime(
     if (confidence_prefix_len) *confidence_prefix_len = 0;
     if (confidence0 && !reuse_first_confidence) *confidence0 = 0.0f;
     if (!g ||
-        !g->spec_logits ||
+        !metal_graph_dspark_logits(g) ||
         !metal_graph_batch_ffn_norm(g) ||
         !dspark_model ||
         !dw ||
@@ -36922,13 +37267,14 @@ static bool dspark_apply_markov_confidence_lazy_runtime(
         /* CUDA can apply the Markov bias and argmax without reading back the
          * full logits row. Metal currently falls through to the CPU path. */
         if (ok && !dspark_markov_bias_disabled() &&
+            !dspark_rank_probe_enabled() &&
             getenv("DS4_DSPARK_NO_GPU_MARKOV") == NULL &&
             g->dspark_draft_tokens &&
             dw->markov_rank != 0 && (dw->markov_rank & 31u) == 0 &&
             final->markov_w1->type == DS4_TENSOR_Q8_0 &&
             final->markov_w2->type == DS4_TENSOR_Q8_0) {
             ds4_gpu_tensor *row_view =
-                ds4_gpu_tensor_view(g->spec_logits,
+                ds4_gpu_tensor_view(metal_graph_dspark_logits(g),
                                     (uint64_t)draft * logits_bytes,
                                     logits_bytes);
             uint64_t gpu_key = 0;
@@ -36960,7 +37306,7 @@ static bool dspark_apply_markov_confidence_lazy_runtime(
         }
 #endif
         if (ok) {
-            ok = ds4_gpu_tensor_read(g->spec_logits,
+            ok = ds4_gpu_tensor_read(metal_graph_dspark_logits(g),
                                      (uint64_t)draft * logits_bytes,
                                      logits,
                                      logits_bytes) != 0;
@@ -36969,6 +37315,7 @@ static bool dspark_apply_markov_confidence_lazy_runtime(
                 if (dspark_markov_bias_disabled()) {
                     token = (int32_t)dspark_argmax_f32(logits, DS4_N_VOCAB);
                 } else if (!dspark_disable_fused_cpu_markov_argmax() &&
+                           !dspark_rank_probe_enabled() &&
                     dspark_markov_q8_0_argmax(&fused_token,
                                               dspark_model,
                                               final->markov_w2,
@@ -36989,6 +37336,7 @@ static bool dspark_apply_markov_confidence_lazy_runtime(
             break;
         }
         proposal[draft] = token;
+        dspark_rank_probe_store(draft, logits);
         produced = draft + 1u;
         confident = produced;
         prev_token = token;
@@ -37080,7 +37428,22 @@ static bool metal_graph_eval_mtp_draft_from_hc(
         uint32_t               pos,
         float                 *logits,
         int                   *top_id) {
-    if (!mtp || !mtp->block.attn_q_a || !g->mtp_raw_cache || !prev_hc || !out_hc) return false;
+    /* DS4_MTP_TRACE: name the graph tensor a draft stopped on. The block is
+     * encoded from the generic decode-layer path, so an unnamed false return
+     * is indistinguishable from "no draft this cycle" at the call site. */
+    const bool mtp_trace = getenv("DS4_MTP_TRACE") != NULL;
+    if (!mtp || !mtp->block.attn_q_a || !g->mtp_raw_cache || !prev_hc || !out_hc) {
+        if (mtp_trace) {
+            fprintf(stderr,
+                    "ds4: mtp trace graph state missing weights=%d raw_cache=%d "
+                    "prev_hc=%d out_hc=%d\n",
+                    mtp && mtp->block.attn_q_a ? 1 : 0,
+                    g->mtp_raw_cache ? 1 : 0,
+                    prev_hc ? 1 : 0,
+                    out_hc ? 1 : 0);
+        }
+        return false;
+    }
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     const uint32_t raw_row = pos % g->raw_cap;
@@ -37092,6 +37455,8 @@ static bool metal_graph_eval_mtp_draft_from_hc(
     ds4_gpu_tensor *saved_after = metal_graph_after_ffn_hc(g);
     const uint32_t saved_tp_world = g->tp_world;
     const uint32_t saved_tp_batch_rows = g->tp_batch_rows;
+    const bool saved_support_block = g->support_block;
+    g->support_block = true;
     g->tp_world = 0;
     g->tp_batch_rows = 0;
     const bool suspended_expert_sharding = saved_tp_world == 2;
@@ -37099,6 +37464,12 @@ static bool metal_graph_eval_mtp_draft_from_hc(
         ds4_gpu_tp_suspend_expert_sharding(1);
     }
     bool ok = ds4_gpu_begin_commands() != 0;
+#define DS4_MTP_TRACE_TRACE(step_) do {                                     \
+        if (!ok && mtp_trace) {                                             \
+            fprintf(stderr, "ds4: mtp trace step " step_                    \
+                    " failed at pos=%u\n", pos);                            \
+        }                                                                   \
+    } while (0)
     if (ok) ok = ds4_gpu_embed_token_hc_tensor(g->mtp_embed,
                                                   base_model->map,
                                                   base_model->size,
@@ -37107,6 +37478,7 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                                   (uint32_t)token,
                                                   DS4_N_EMBD,
                                                   1, base_weights->token_embd->type) != 0;
+    DS4_MTP_TRACE_TRACE("embed_hc");
     if (ok) ok = ds4_gpu_rms_norm_weight_tensor(g->mtp_enorm,
                                                   g->mtp_embed,
                                                   mtp_model->map,
@@ -37114,6 +37486,7 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                                   mtp->enorm->abs_offset,
                                                   DS4_N_EMBD,
                                                   DS4_RMS_EPS) != 0;
+    DS4_MTP_TRACE_TRACE("enorm");
     if (ok) ok = ds4_gpu_matmul_q8_0_tensor(g->mtp_eproj,
                                               mtp_model->map,
                                               mtp_model->size,
@@ -37122,10 +37495,12 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                               DS4_N_EMBD,
                                               g->mtp_enorm,
                                               1) != 0;
+    DS4_MTP_TRACE_TRACE("e_proj");
     if (ok) ok = ds4_gpu_repeat_hc_tensor(g->mtp_eproj_hc,
                                             g->mtp_eproj,
                                             DS4_N_EMBD,
                                             DS4_N_HC) != 0;
+    DS4_MTP_TRACE_TRACE("e_proj_hc");
     if (ok) ok = ds4_gpu_rms_norm_weight_rows_tensor(g->mtp_hnorm_hc,
                                                        prev_hc,
                                                        mtp_model->map,
@@ -37134,6 +37509,7 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                                        DS4_N_EMBD,
                                                        DS4_N_HC,
                                                        DS4_RMS_EPS) != 0;
+    DS4_MTP_TRACE_TRACE("hnorm_hc");
     if (ok) ok = ds4_gpu_matmul_q8_0_tensor(g->mtp_hproj_hc,
                                               mtp_model->map,
                                               mtp_model->size,
@@ -37142,10 +37518,12 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                               DS4_N_EMBD,
                                               g->mtp_hnorm_hc,
                                               DS4_N_HC) != 0;
+    DS4_MTP_TRACE_TRACE("h_proj");
     if (ok) ok = ds4_gpu_add_tensor(g->mtp_input_hc,
                                       g->mtp_eproj_hc,
                                       g->mtp_hproj_hc,
                                       (uint32_t)hc_dim) != 0;
+    DS4_MTP_TRACE_TRACE("input_hc");
     if (ok) {
         g->cur_hc_by_tier[g->active_tier] = g->mtp_input_hc;
         g->after_ffn_hc_by_tier[g->active_tier] = out_hc;
@@ -37160,6 +37538,7 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                              n_raw,
                                              token);
     }
+    DS4_MTP_TRACE_TRACE("block");
     if (ok) g->cur_hc_by_tier[g->active_tier] = out_hc;
     if (ok) ok = metal_graph_encode_output_head_mtp(g,
                                                     base_model,
@@ -37167,23 +37546,87 @@ static bool metal_graph_eval_mtp_draft_from_hc(
                                                     mtp_model,
                                                     mtp,
                                                     base_weights->output->dim[1]);
+    DS4_MTP_TRACE_TRACE("hc_head");
     if (ok && top_id) {
         ok = ds4_gpu_argmax_tensor(metal_graph_comp_selected(g),
                                    metal_graph_logits(g),
                                    DS4_N_VOCAB) != 0;
     }
+    DS4_MTP_TRACE_TRACE("argmax");
     if (ok) ok = ds4_gpu_end_commands() != 0;
+    DS4_MTP_TRACE_TRACE("end_commands");
+#undef DS4_MTP_TRACE_TRACE
     if (suspended_expert_sharding) {
         ds4_gpu_tp_suspend_expert_sharding(0);
     }
     g->cur_hc_by_tier[g->active_tier] = saved_cur;
     g->after_ffn_hc_by_tier[g->active_tier] = saved_after;
+    g->support_block = saved_support_block;
 
     if (ok && logits) {
         ok = ds4_gpu_tensor_read(metal_graph_logits(g), 0, logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
     }
     if (ok && top_id) {
         ok = ds4_gpu_tensor_read(metal_graph_comp_selected(g), 0, top_id, sizeof(*top_id)) != 0;
+    }
+    if (ok && mtp_trace) {
+        /* DS4_MTP_TRACE: dump the first row of every stage once, so a NaN can
+         * be pinned to the stage that introduced it instead of inferred from
+         * the final logits. */
+        static int traced;
+        if (traced < 2) {
+            traced++;
+            struct { const char *name; ds4_gpu_tensor *t; } probe[] = {
+                {"embed", g->mtp_embed}, {"enorm", g->mtp_enorm},
+                {"e_proj", g->mtp_eproj}, {"e_proj_hc", g->mtp_eproj_hc},
+                {"hnorm_hc", g->mtp_hnorm_hc}, {"h_proj_hc", g->mtp_hproj_hc},
+                {"input_hc", g->mtp_input_hc}, {"out_hc", out_hc},
+                {"after_attn", metal_graph_after_attn_hc(g)},
+                {"attn_out", metal_graph_attn_out(g)},
+                {"attn_cur", metal_graph_attn_cur(g)},
+                {"routed_out", metal_graph_routed_out(g)},
+                {"shared_out", metal_graph_shared_out(g)},
+                {"ffn_norm", metal_graph_ffn_norm(g)},
+                {"router_logits", metal_graph_router_logits(g)},
+                {"routed_gate", metal_graph_routed_gate(g)},
+                {"routed_mid", metal_graph_routed_mid(g)},
+                {"routed_down", metal_graph_routed_down(g)},
+                {"out_pre", metal_graph_output_pre(g)},
+                {"out_weights", metal_graph_output_weights(g)},
+                {"out_embd", metal_graph_output_embd(g)},
+                {"out_norm", metal_graph_output_norm(g)},
+            };
+            fprintf(stderr, "ds4: mtp trace stages pos=%u n_raw=%u\n", pos, n_raw);
+            for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (!probe[i].t ||
+                    !ds4_gpu_tensor_read(probe[i].t, 0, v, sizeof(v))) {
+                    fprintf(stderr, "ds4: mtp trace   %-12s read failed\n",
+                            probe[i].name);
+                    continue;
+                }
+                fprintf(stderr, "ds4: mtp trace   %-12s %g %g %g %g\n",
+                        probe[i].name, (double)v[0], (double)v[1],
+                        (double)v[2], (double)v[3]);
+            }
+            /* The router decides the routed sum, so a NaN there is a different
+             * bug from a NaN in an expert product. */
+            float rw[DS4_MAX_EXPERT_USED] = {0};
+            int32_t rs[DS4_MAX_EXPERT_USED] = {0};
+            const uint64_t rw_bytes = (uint64_t)DS4_N_EXPERT_USED * sizeof(float);
+            const uint64_t rs_bytes = (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t);
+            if (ds4_gpu_tensor_read(metal_graph_router_weights(g), 0, rw,
+                                    rw_bytes) &&
+                ds4_gpu_tensor_read(metal_graph_router_selected(g), 0, rs,
+                                    rs_bytes)) {
+                fprintf(stderr,
+                        "ds4: mtp trace   router sel=%d,%d,%d,%d,%d,%d "
+                        "w=%g,%g,%g,%g,%g,%g\n",
+                        rs[0], rs[1], rs[2], rs[3], rs[4], rs[5],
+                        (double)rw[0], (double)rw[1], (double)rw[2],
+                        (double)rw[3], (double)rw[4], (double)rw[5]);
+            }
+        }
     }
     if (ok && g->mtp_n_raw < g->raw_window) g->mtp_n_raw++;
     g->tp_world = saved_tp_world;
@@ -38350,7 +38793,8 @@ static bool metal_graph_prefill_layer_major(
                                                             start,
                                                             n_tokens,
                                                             NULL,
-                                                            0);
+                                                            0,
+                                                            false);
             if (!ok) {
                 fprintf(stderr, "ds4: gpu layer-major prefill layer %u ffn encode failed\n", il);
             }
@@ -66646,13 +67090,36 @@ static void engine_print_layout(const ds4_engine *e) {
  * TP partner of the output-head tier when decode TP is active (it has the
  * output-head copy from output TP and plenty of free VRAM), otherwise the
  * head tier itself. The strict multi-tier weight cache is offset-keyed, so
- * support tensors are registered with a disjoint offset bias. */
+ * support tensors are registered with a disjoint offset bias.
+ *
+ * SSD streaming is the third case: the main graph stays on tier 0 and the
+ * remaining tiers are expert-cache VRAM. There the draft block cannot share
+ * tier 0 (the dense weights leave no room for ~5.6 GiB of support weights),
+ * so it claims the cache tier with the most free VRAM and the expert bank
+ * takes what is left: the bank installs later and measures live free VRAM. */
 static int engine_install_dspark_support_cache(ds4_engine *e) {
-    if (!e->multi_tier || e->support_kind != DS4_SUPPORT_DSPARK) return 0;
+    if (e->support_kind != DS4_SUPPORT_DSPARK) return 0;
     if (!e->dspark) return 0;
     if (!e->mtp_model.map || e->mtp_model.n_tensors == 0) return 0;
 
-    int exec_tier = e->placement[DS4_N_LAYER + 1];
+    const bool streaming_support =
+        e->ssd_streaming && !e->multi_tier && e->gpu_cfg.n_gpus > 1;
+    if (!e->multi_tier && !streaming_support) return 0;
+
+    int exec_tier;
+    if (streaming_support) {
+        exec_tier = -1;
+        uint64_t best_free = 0;
+        for (int t = 1; t < e->gpu_cfg.n_gpus; t++) {
+            const uint64_t f = ds4_gpu_tier_free_vram(t);
+            if (exec_tier < 0 || f > best_free) {
+                best_free = f;
+                exec_tier = t;
+            }
+        }
+    } else {
+        exec_tier = e->placement[DS4_N_LAYER + 1];
+    }
     if (exec_tier < 0 || exec_tier >= e->gpu_cfg.n_gpus) exec_tier = 0;
     const bool tp_decode = e->cuda_tensor_parallel;
     const int tp_half = e->gpu_cfg.n_gpus / 2;
@@ -66681,19 +67148,37 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
         return -1;
     }
 
-    /* Greedy pack: exec tier first, then the other TP-partner tiers.
-     * Entries always claim the executor device; spilled tensors are read
-     * through peer access. Per-tier budget leaves room for the graph
-     * scratch and allocator slack that session_create allocates later. */
-    int order[DS4_MAX_GPUS];
-    int n_order = 0;
-    order[n_order++] = exec_tier;
-    for (int t = e->gpu_cfg.n_gpus - 1; t >= 0; t--) {
-        if (t == exec_tier) continue;
-        if (tp_decode && t < tp_half) continue; /* home tiers are packed full */
-        order[n_order++] = t;
+    /* The draft model is one resident unit: all of it on a single device, or
+     * DSpark stays off. A half-resident drafter would read the missing half
+     * over the slowest link in the system on every draft step, which is worse
+     * than not drafting at all.
+     *
+     * GGUF tensor data is contiguous, so one range spanning the first to the
+     * last tensor installs everything the block touches — including tensors
+     * the support detector never classified. The expert bank on this tier is
+     * sized afterwards from the VRAM that is left, exactly like a primary
+     * tier's, so budget here is reserved before anything else claims the
+     * tier. */
+    uint64_t data_off = UINT64_MAX;
+    uint64_t data_end = 0;
+    for (uint64_t ti = 0; ti < e->mtp_model.n_tensors; ti++) {
+        const ds4_tensor *t = &e->mtp_model.tensors[ti];
+        if (t->bytes == 0) continue;
+        if (t->abs_offset < data_off) data_off = t->abs_offset;
+        if (t->abs_offset + t->bytes > data_end) data_end = t->abs_offset + t->bytes;
     }
-    uint64_t reserve = 4ull * 1024ull * 1024ull * 1024ull + (1ull << 29);
+    if (data_off == UINT64_MAX || data_end <= data_off) {
+        fprintf(stderr,
+                "ds4: DSpark support model carries no tensor data; "
+                "disabling DSpark runtime\n");
+        return -1;
+    }
+    const uint64_t data_bytes = data_end - data_off;
+
+    /* VRAM this tier must keep for what session_create allocates later (graph
+     * scratch, capture buffers, cuBLAS workspace). Reserving it before the
+     * residency check keeps a resident drafter from starving its own tier. */
+    uint64_t reserve = 2ull << 30;
     {
         const char *renv = getenv("DS4_DSPARK_CACHE_RESERVE_GB");
         if (renv && renv[0]) {
@@ -66701,73 +67186,102 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
             if (gv >= 1 && gv <= 32) reserve = (uint64_t)gv << 30;
         }
     }
+
+    /* Base-model buckets that must sit next to the support weights: the draft
+     * block embeds tokens with the base embedding and its final logits are a
+     * matmul with the base output head. */
+    const int bucket_entries[2] = {0, DS4_N_LAYER + 1};
+    const char *bucket_names[2] = {"embedding", "output head"};
+    const int n_buckets = streaming_support ? 2 : 1;
+    uint64_t bucket_bytes = 0;
+    for (int bi = 0; bi < n_buckets; bi++) {
+        for (uint64_t ti = 0; ti < e->model.n_tensors; ti++) {
+            const ds4_tensor *t = &e->model.tensors[ti];
+            if (t->bytes == 0) continue;
+            if (tensor_to_entry(t, DS4_N_LAYER) != bucket_entries[bi]) continue;
+            bucket_bytes += t->bytes;
+        }
+    }
+
+    const uint64_t need = data_bytes + bucket_bytes;
+    const uint64_t free_b = ds4_gpu_tier_free_vram(exec_tier);
+    const uint64_t available = free_b > reserve ? free_b - reserve : 0;
+    fprintf(stderr,
+            "ds4: DSpark draft model residency: tier=%d free=%.2f GiB, "
+            "weights+buckets=%.2f GiB (draft %.2f + base %.2f), reserve=%.2f GiB\n",
+            exec_tier,
+            (double)free_b / 1073741824.0,
+            (double)need / 1073741824.0,
+            (double)data_bytes / 1073741824.0,
+            (double)bucket_bytes / 1073741824.0,
+            (double)reserve / 1073741824.0);
+    if (need > available) {
+        fprintf(stderr,
+                "ds4: DSpark draft model does not fit entirely on tier %d "
+                "(need %.2f GiB, available %.2f GiB); disabling DSpark runtime. "
+                "It is never split across devices.\n",
+                exec_tier,
+                (double)need / 1073741824.0,
+                (double)available / 1073741824.0);
+        return -1;
+    }
+
     const uint64_t range_cap =
         e->mtp_model.n_tensors > e->model.n_tensors
             ? e->mtp_model.n_tensors : e->model.n_tensors;
     ds4_tensor_range *ranges =
         xmalloc((size_t)range_cap * sizeof(ranges[0]));
-    bool *placed = xmalloc((size_t)e->mtp_model.n_tensors * sizeof(placed[0]));
-    memset(placed, 0, (size_t)e->mtp_model.n_tensors * sizeof(placed[0]));
-    uint64_t remaining = 0;
-    for (uint64_t ti = 0; ti < e->mtp_model.n_tensors; ti++) {
-        if (e->mtp_model.tensors[ti].bytes != 0) remaining++;
-    }
-    for (int oi = 0; oi < n_order && remaining != 0; oi++) {
-        const int tier = order[oi];
-        const uint64_t free_b = ds4_gpu_tier_free_vram(tier);
-        /* The executor tier later hosts the per-tier graph scratch, the
-         * dspark capture buffers, and cuBLAS workspace; spill tiers only
-         * host the graph scratch. */
-        const uint64_t tier_reserve =
-            tier == exec_tier ? reserve : (reserve > (1ull << 30)
-                                               ? reserve - (1ull << 30) : reserve);
-        uint64_t budget = free_b > tier_reserve ? free_b - tier_reserve : 0;
-        fprintf(stderr,
-                "ds4: DSpark support pack tier=%d free=%.2f GiB budget=%.2f GiB\n",
-                tier,
-                (double)free_b / 1073741824.0,
-                (double)budget / 1073741824.0);
-        if (budget == 0) continue;
-        int n = 0;
-        for (uint64_t ti = 0; ti < e->mtp_model.n_tensors; ti++) {
-            const ds4_tensor *t = &e->mtp_model.tensors[ti];
-            if (placed[ti] || t->bytes == 0) continue;
-            if (t->bytes > budget) continue;
-            ranges[n].source_offset = t->abs_offset;
-            ranges[n].bytes = t->bytes;
-            ranges[n].target_device = g_gpu[tier].device_id;
-            n++;
-            placed[ti] = true;
-            budget -= t->bytes;
-            remaining--;
-        }
-        if (n == 0) continue;
+    {
+        const ds4_tensor_range whole = {
+            data_off, data_bytes, g_gpu[exec_tier].device_id
+        };
         const int rc = ds4_gpu_device_cache_support_tensors(
-                g_gpu[tier].device_id,
                 g_gpu[exec_tier].device_id,
-                ranges, n, 0);
+                g_gpu[exec_tier].device_id,
+                &whole, 1, 0);
         if (rc != 0) {
             fprintf(stderr,
-                    "ds4: DSpark support cache install failed on tier %d (rc=%d)\n",
-                    tier, rc);
-            free(placed);
+                    "ds4: DSpark draft model install failed on tier %d "
+                    "(rc=%d); disabling DSpark runtime\n", exec_tier, rc);
             free(ranges);
             return -1;
         }
         fprintf(stderr,
-                "ds4: DSpark support tensors cached on tier %d (%d tensors%s)\n",
-                tier, n, tier == exec_tier ? ", executor tier" : ", peer spill");
+                "ds4: DSpark draft model resident on tier %d (%.2f GiB, "
+                "whole model)\n",
+                exec_tier, (double)data_bytes / 1073741824.0);
     }
+
     /* The DSpark draft block embeds tokens through the BASE model's
      * embedding tensors, which normally live only on the embedding tier.
      * Install the embedding bucket (placement entry 0) on the executor
-     * tier as well, through the normal main-model cache API. */
-    {
+     * tier as well, through the normal main-model cache API.
+     *
+     * Under streaming the executor tier is a cache tier, not the head tier,
+     * so the base output head has to follow the draft block too: the block's
+     * final logits are a matmul with base_weights->output (see
+     * metal_graph_eval_dspark_base_logits). Replicating both buckets keeps
+     * the whole draft block local; without the head copy each draft step
+     * would pull 512 MiB of head weights across the cache tier's link. */
+    if (streaming_support) {
+        /* The base buckets are resolved by offset into the main model map,
+         * which multi-tier registers in engine_install_per_device_caches.
+         * Streaming has no such call before this point. Idempotent, no copy. */
+        if (!ds4_gpu_register_model_map_no_copy(e->model.map, e->model.size)) {
+            fprintf(stderr,
+                    "ds4: DSpark base bucket install: model map registration "
+                    "failed\n");
+            free(ranges);
+            return -1;
+        }
+    }
+    for (int bi = 0; bi < n_buckets; bi++) {
+        const int entry = bucket_entries[bi];
         int n = 0;
         for (uint64_t ti = 0; ti < e->model.n_tensors; ti++) {
             const ds4_tensor *t = &e->model.tensors[ti];
             if (t->bytes == 0) continue;
-            if (tensor_to_entry(t, DS4_N_LAYER) != 0) continue;
+            if (tensor_to_entry(t, DS4_N_LAYER) != entry) continue;
             ranges[n].source_offset = t->abs_offset;
             ranges[n].bytes = t->bytes;
             ranges[n].target_device = g_gpu[exec_tier].device_id;
@@ -66780,28 +67294,19 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
                     ranges, n, 1);
             if (rc != 0) {
                 fprintf(stderr,
-                        "ds4: DSpark base embedding cache install failed on "
+                        "ds4: DSpark base %s cache install failed on "
                         "tier %d (rc=%d)\n",
-                        exec_tier, rc);
-                free(placed);
+                        bucket_names[bi], exec_tier, rc);
                 free(ranges);
                 return -1;
             }
             fprintf(stderr,
-                    "ds4: DSpark base embedding bucket cached on tier %d "
+                    "ds4: DSpark base %s bucket cached on tier %d "
                     "(%d tensors)\n",
-                    exec_tier, n);
+                    bucket_names[bi], exec_tier, n);
         }
     }
-    free(placed);
     free(ranges);
-    if (remaining != 0) {
-        fprintf(stderr,
-                "ds4: DSpark support cache could not place %llu tensors "
-                "(insufficient free VRAM); disabling DSpark runtime\n",
-                (unsigned long long)remaining);
-        return -1;
-    }
     return 0;
 }
 
@@ -67815,17 +68320,27 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (opt->mtp_path && opt->mtp_path[0] &&
         opt->distributed.role == DS4_DISTRIBUTED_NONE) {
-        if (e->ssd_streaming && getenv("DS4_DSPARK_ALLOW_STREAMING") == NULL) {
-            fprintf(stderr, "ds4: --ssd-streaming is not compatible with --mtp-model yet\n");
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
         ds4_dspark_summary dspark = {0};
         e->support_kind =
             support_model_detect(&e->mtp_model, &e->support_stages, &dspark);
         if (!support_model_checkpoint_compatible(&e->mtp_model)) {
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        /*
+         * Streaming keeps the main graph on tier 0 and the other tiers as
+         * expert-cache VRAM. DSpark is the one support model with a per-tier
+         * weight path (engine_install_dspark_support_cache), so it can stay
+         * resident on a cache tier: the draft block reads only the captured
+         * target hidden states, and its weights never travel the host link.
+         * Legacy MTP has no such path, so it keeps the old refusal.
+         */
+        if (e->ssd_streaming && e->support_kind == DS4_SUPPORT_MTP_LEGACY &&
+            getenv("DS4_DSPARK_ALLOW_STREAMING") == NULL) {
+            fprintf(stderr,
+                    "ds4: --ssd-streaming is not compatible with legacy --mtp-model yet\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -67841,6 +68356,30 @@ static int ds4_engine_open_internal(ds4_engine **out,
             } else {
                 mtp_weights_bind(&e->mtp_weights, &e->mtp_model);
                 e->mtp_ready = true;
+                /*
+                 * The draft block reads its weights by file offset, exactly
+                 * like a base layer. Give the CUDA resolver the support map so
+                 * it can tell this GGUF apart from the main one: dense tensors
+                 * are then pinned in host memory (the base graph owns the dense
+                 * VRAM budget) and the routed experts travel the expert-cache
+                 * admission path with this map's fd. The bias keeps offsets
+                 * from colliding with the main model's cache entries.
+                 */
+#if !defined(DS4_NO_GPU)
+                if (e->backend != DS4_BACKEND_CPU) {
+                    const uint64_t bias =
+                        (e->model.size + 4095ull) & ~4095ull;
+                    if (!ds4_gpu_register_support_map(e->mtp_model.map,
+                                                      e->mtp_model.size,
+                                                      bias)) {
+                        fprintf(stderr,
+                                "ds4: failed to register the MTP support map\n");
+                        ds4_engine_close(e);
+                        *out = NULL;
+                        return 1;
+                    }
+                }
+#endif
                 fprintf(stderr, "ds4: MTP support model loaded: %s (draft=%d)\n",
                         opt->mtp_path,
                         e->mtp_draft_tokens);
@@ -67982,6 +68521,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+        /* A DSpark support model claims a cache tier here, before the expert
+         * bank is sized: the bank installs at session_create and derives its
+         * expert count from live free VRAM, so the draft block has to be
+         * resident first. */
+        if (engine_install_dspark_support_cache(e) != 0) {
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         if (!ds4_engine_configure_streaming_auto_cache(e, opt->context_size)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -68739,6 +69287,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
          * support model when loaded. */
         if (support_model_runtime_ready) {
             (void)ds4_gpu_set_model_fd_for_map(e->mtp_model.fd, e->mtp_model.map);
+            (void)ds4_gpu_set_support_model_fd_for_map(e->mtp_model.fd,
+                                                       e->mtp_model.map);
             /* SSD streaming resolves the support model the same way as the
              * target: dense tensors are cached lazily by the range resolver
              * and routed experts stream through the selected-slot cache. An
@@ -69666,6 +70216,7 @@ static void ds4_session_print_dspark_stats(const ds4_session *s) {
             net_saved,
             draft_hist,
             accept_hist);
+    dspark_rank_probe_report();
 }
 #endif
 
@@ -69922,7 +70473,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         e->shared_prefill_workspace_ready
             ? &e->shared_prefill_workspace
             : NULL;
-    s->graph.dspark_exec_tier = e->multi_tier ? e->dspark_exec_tier : 0;
+    /* The draft block executes wherever its weights are resident, which is
+     * the tier engine_install_dspark_support_cache picked at engine open
+     * (streaming: the expert-cache tier; multi-tier: the head tier). It stays
+     * 0 when no support cache was installed (single tier). */
+    s->graph.dspark_exec_tier = e->dspark_exec_tier;
     if (!metal_graph_alloc_raw_cap(&s->graph, &e->weights, shape_layer,
                                    raw_cap, (uint32_t)ctx_size, s->prefill_cap,
                                    need_spec_verifier,
@@ -73022,6 +73577,32 @@ static bool ds4_session_dspark_capture_batch_current(const ds4_session *s) {
            batch_end <= (uint32_t)s->checkpoint.len;
 }
 
+/* The anchor a proposal starts from. A verified batch is captured row-major, and
+ * the accepted prefix decides which of those rows is "now": the one-row capture
+ * still holds the state of the last plain decode, a different position
+ * entirely. Without this, any cycle that follows a verify has no usable anchor
+ * (the length gate fails), so the cycle proposes nothing and the scheduler then
+ * pauses on top of that. Rebuild the one-row anchor from the batch row of the
+ * last accepted token instead. */
+static bool ds4_session_dspark_anchor_ready(ds4_session *s) {
+    if (ds4_session_dspark_capture_current(s)) return true;
+    if (!s || ds4_session_is_cpu(s) || !s->checkpoint_valid) return false;
+    ds4_gpu_graph *g = &s->graph;
+    if (!g->dspark_capture_enabled || !g->dspark_capture_batch_valid) {
+        return false;
+    }
+    const uint32_t pos = (uint32_t)s->checkpoint.len;
+    const uint32_t start = g->dspark_capture_batch_start;
+    const uint32_t tokens = g->dspark_capture_batch_tokens;
+    if (tokens == 0 || pos == 0 || start >= pos) return false;
+    const uint32_t row = pos - 1u - start;
+    if (row >= tokens) return false;
+    if (!metal_graph_dspark_sync_hidden_row(g, row)) return false;
+    g->dspark_capture_valid = true;
+    g->dspark_capture_checkpoint_len = pos;
+    return true;
+}
+
 static void ds4_session_note_legacy_mtp_probe(ds4_session *s,
                                               int token,
                                               bool mtp_probe_log) {
@@ -73048,8 +73629,19 @@ static bool ds4_session_prepare_legacy_mtp_draft(ds4_session *s,
         (e->mtp_draft_tokens <= 1 && !mtp_probe_log)) {
         return false;
     }
+#if !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    /* The cache-tier expert offload and tier-scoped helpers leave the CUDA
+     * device on whatever tier they last used; the draft block's weights,
+     * scratch and output head all live on the graph's main tier. */
+    if (s->graph.active_tier >= 0 &&
+        ds4_gpu_set_current_device(s->graph.active_tier) != 0) {
+        return false;
+    }
+#endif
 
     int mtp_top = -1;
+    const bool mtp_trace = getenv("DS4_MTP_TRACE") != NULL;
+    const bool mtp_full = getenv("DS4_MTP_FULL_LOGITS") != NULL;
     if (metal_graph_eval_mtp_draft(&s->graph,
                                    &e->model,
                                    &e->weights,
@@ -73057,10 +73649,30 @@ static bool ds4_session_prepare_legacy_mtp_draft(ds4_session *s,
                                    &e->mtp_weights,
                                    token,
                                    pos,
-                                   getenv("DS4_MTP_FULL_LOGITS") ? s->mtp_logits : NULL,
+                                   mtp_full ? s->mtp_logits : NULL,
                                    &mtp_top)) {
         s->mtp_draft_token = mtp_top >= 0 ? mtp_top : sample_argmax(s->mtp_logits, DS4_N_VOCAB);
         s->mtp_draft_valid = true;
+        if (mtp_trace) {
+            /* A draft that is always the same id means the block's logits are
+             * not a distribution; print the row so the caller can tell an
+             * all-zero row from a wrong head. */
+            static int traced;
+            if (traced < 4) {
+                traced++;
+                fprintf(stderr, "ds4: mtp trace draft pos=%u token=%d top=%d",
+                        pos, token, s->mtp_draft_token);
+                if (mtp_full) {
+                    int best = 0;
+                    for (int v = 1; v < (int)DS4_N_VOCAB; v++)
+                        if (s->mtp_logits[v] > s->mtp_logits[best]) best = v;
+                    fprintf(stderr, " best=%d l0=%.4g l[best]=%.4g",
+                            best, (double)s->mtp_logits[0],
+                            (double)s->mtp_logits[best]);
+                }
+                fprintf(stderr, "\n");
+            }
+        }
         return true;
     }
     if (mtp_probe_log) {
@@ -73126,7 +73738,7 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
         return false;
     }
     if (probe_log || enabled) {
-        const bool capture_ok = ds4_session_dspark_capture_current(s);
+        const bool capture_ok = ds4_session_dspark_anchor_ready(s);
         const bool batch_capture_ok =
             ds4_session_dspark_capture_batch_current(s);
         const ds4_dspark_weights *dw = &s->engine->dspark_weights;
@@ -73397,7 +74009,7 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
                 float *markov_bias =
                     xmalloc((size_t)DS4_N_VOCAB * sizeof(markov_bias[0]));
                 markov_ok =
-                    ds4_gpu_tensor_read(s->graph.spec_logits,
+                    ds4_gpu_tensor_read(metal_graph_dspark_logits(&s->graph),
                                         0,
                                         logits,
                                         logits_bytes) != 0 &&
@@ -73416,7 +74028,7 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
                      * writeback for probe mode, where spec_logits may be
                      * inspected after Markov correction. */
                     markov_ok =
-                        ds4_gpu_tensor_write(s->graph.spec_logits,
+                        ds4_gpu_tensor_write(metal_graph_dspark_logits(&s->graph),
                                              0,
                                              logits,
                                              logits_bytes) != 0;
@@ -75678,6 +76290,7 @@ static int ds4_session_eval_dspark_speculative_argmax(
 
     const int target_top = sample_argmax(s->logits, DS4_N_VOCAB);
     if (target_top != drafts[0]) {
+        dspark_rank_probe_note(0, target_top);
         if (stats_enabled) {
             s->dspark_stats.first_misses++;
             ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, 0);
@@ -75762,7 +76375,10 @@ static int ds4_session_eval_dspark_speculative_argmax(
     if (ok) {
         commit_drafts = 1;
         for (int i = 1; i < draft_n; i++) {
-            if (row_tops[i - 1] != drafts[i]) break;
+            if (row_tops[i - 1] != drafts[i]) {
+                dspark_rank_probe_note((uint32_t)i, row_tops[i - 1]);
+                break;
+            }
             commit_drafts++;
         }
     }
@@ -79132,7 +79748,7 @@ static bool metal_graph_eval_mixed_prefill_decode(
         }
         if (ok) {
             ok = metal_graph_encode_layer_ffn_batch(
-                    g, model, layer, il, start, prefill_rows, NULL, 0);
+                    g, model, layer, il, start, prefill_rows, NULL, 0, false);
         }
         if (ok) {
             ok = metal_graph_encode_routed_session_batch(

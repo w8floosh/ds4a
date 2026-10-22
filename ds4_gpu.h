@@ -278,6 +278,10 @@ int ds4_gpu_synchronize(void);
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
 int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map);
+/* Register the descriptor backing a support model's GGUF (MTP/DSpark) so a
+ * transient streamed-expert table built from its offsets reads that file
+ * instead of the main model's. */
+int ds4_gpu_set_support_model_fd_for_map(int fd, const void *model_map);
 int ds4_gpu_build_derived_artifacts(const void *model_map, uint64_t model_size,
                                     const char *model_path);
 int ds4_gpu_range_selectively_cached(uint64_t offset, uint64_t bytes);
@@ -380,6 +384,11 @@ uint64_t ds4_gpu_free_bytes(int device_id);
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;
     uint64_t    model_size;
+    /* File the expert bytes come from when they are not device-resident.
+     * Support models (MTP/DSpark) live in their own GGUF, so the admission
+     * path cannot read them through the main model fd. <= 0 means the main
+     * model fd. */
+    int         fd;
     uint32_t    layer;
     uint32_t    n_total_expert;
     uint64_t    gate_offset;

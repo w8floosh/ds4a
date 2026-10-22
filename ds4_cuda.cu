@@ -99,6 +99,19 @@ static int g_model_range_mapping_supported = 1;
 static int g_model_hmm_direct;
 static int g_model_fd = -1;
 static const void *g_model_fd_host_base;
+/* Second-GGUF readers (MTP/DSpark) own a different descriptor than the main
+ * model. The MoE dispatch rebuilds its compacted expert table from offsets
+ * alone, so it must know which file those offsets belong to: otherwise it
+ * falls back to g_model_fd and streams the wrong bytes into the table. */
+static const void *g_support_model_map;
+static int g_support_model_fd = -1;
+
+static int cuda_stream_support_model_fd(const void *model_map) {
+    if (model_map != NULL && model_map == g_support_model_map) {
+        return g_support_model_fd;
+    }
+    return g_model_fd;
+}
 static int g_model_direct_fd = -1;
 static uint64_t g_model_direct_align = 1;
 static uint64_t g_model_file_size;
@@ -121,7 +134,6 @@ static int g_cuda_decode_score8;
 static int g_cuda_no_decode_value512;
 static int g_cuda_no_top1;
 static int g_cuda_end_stream_sync;
-static int g_cuda_no_setdevice_cache;
 static int g_cuda_exact_score_split_graph;
 static int g_cuda_exact_score_split_ldg;
 static int g_cuda_exact_score_split_vec4;
@@ -823,7 +835,8 @@ static int g_cuda_pread_pool_started;
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload,
-                                 int use_page_cache);
+                                 int use_page_cache,
+                                 int fd);
 
 static void *cuda_pread_pool_worker(void *arg) {
     cuda_pread_pool *pool = (cuda_pread_pool *)arg;
@@ -851,7 +864,8 @@ static void *cuda_pread_pool_worker(void *arg) {
             job->payload = NULL;
             job->ok = cuda_model_stage_read(job->stage, job->stage_capacity,
                                             job->offset, job->bytes,
-                                            &job->payload, job->use_page_cache);
+                                            &job->payload, job->use_page_cache,
+                                            job->fd);
             /* File a qualifying miss in the arena on the way through, so the
              * next fetch of this expert is a hit. A parallel copy in the read
              * thread, never a second read and never a device round trip. */
@@ -1256,7 +1270,6 @@ static void cuda_decode_dispatch_env_refresh(void) {
     g_cuda_no_decode_value512 = getenv("DS4_CUDA_NO_DECODE_VALUE512") != NULL;
     g_cuda_no_top1 = getenv("DS4_CUDA_NO_TOP1") != NULL;
     g_cuda_end_stream_sync = getenv("DS4_CUDA_END_STREAM_SYNC") != NULL;
-    g_cuda_no_setdevice_cache = getenv("DS4_CUDA_NO_SETDEVICE_CACHE") != NULL;
     g_cuda_exact_score_split_graph =
         getenv("DS4_CUDA_EXACT_SCORE_SPLIT_GRAPH") != NULL;
     g_cuda_exact_score_split_ldg =
@@ -1347,6 +1360,9 @@ struct cuda_model_range {
     int host_registered;
     int arena_allocated;
     int borrowed;
+    /* device_ptr aliases a pinned host copy (support-model dense weights): it
+     * must be released with cudaFreeHost, never cudaFree. */
+    int host_pinned;
 };
 
 struct cuda_model_arena {
@@ -2279,16 +2295,76 @@ extern "C" int ds4_gpu_register_support_map(const void *map, uint64_t size, uint
     return 1;
 }
 
+/*
+ * Dense weights of a support model (the MTP draft block's projections and
+ * norms) are read on every draft step but must not claim VRAM: at 96k context
+ * the base graph's non-routed slab already sits on the capacity wall. Pin one
+ * host copy per tensor and hand out its zero-copy device alias; the kernels
+ * read it over the link. This is deliberately the last resort after the
+ * multi-tier selective cache, so a support model that IS installed on a cache
+ * tier (DSpark) keeps resolving to device memory.
+ *
+ * Routed experts never come through here: the expert admission path streams
+ * them into its own slabs, and their per-call table keeps the draft block off
+ * this path entirely.
+ */
+static const char *cuda_support_pinned_ptr(const void *model_map,
+                                           uint64_t offset,
+                                           uint64_t bytes,
+                                           const char *what) {
+    if (bytes == 0 || offset > g_support_host_size ||
+        bytes > g_support_host_size - offset) {
+        return NULL;
+    }
+    for (const cuda_model_range &r : g_model_ranges) {
+        if (r.host_base == model_map && r.offset == offset && r.bytes >= bytes) {
+            return r.device_ptr;
+        }
+    }
+    void *host = NULL;
+    if (cudaMallocHost(&host, (size_t)bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        fprintf(stderr,
+                "ds4: CUDA support weight pin failed for %s (%.2f MiB)\n",
+                what ? what : "weights", (double)bytes / 1048576.0);
+        return NULL;
+    }
+    memcpy(host, (const char *)model_map + offset, (size_t)bytes);
+    void *dev = NULL;
+    const cudaError_t err = cudaHostGetDevicePointer(&dev, host, 0);
+    if (err != cudaSuccess || !dev) {
+        fprintf(stderr,
+                "ds4: CUDA support weight mapping failed for %s: %s\n",
+                what ? what : "weights", cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        (void)cudaFreeHost(host);
+        return NULL;
+    }
+    g_model_ranges.push_back({model_map, offset, bytes, (char *)dev,
+                              host, (char *)dev, bytes, 0, 0, 0, 1});
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        fprintf(stderr, "ds4: CUDA support weight %s pinned %.2f MiB\n",
+                what ? what : "weights", (double)bytes / 1048576.0);
+    }
+    return (const char *)dev;
+}
+
 static const char *cuda_resolve_weight_ptr(const void *model_map,
                                             uint64_t offset,
                                             uint64_t bytes,
                                             int logical_tier,
                                             const char *label) {
+    const bool support_map =
+        g_support_host_base && model_map == g_support_host_base;
+    const uint64_t host_offset = offset;
+    if (support_map) {
+        if (g_n_gpus <= 1) {
+            return cuda_support_pinned_ptr(model_map, host_offset, bytes, label);
+        }
+        offset += g_support_offset_bias;
+    }
     if (g_n_gpus <= 1) {
         return cuda_model_range_ptr(model_map, offset, bytes, label);
-    }
-    if (g_support_host_base && model_map == g_support_host_base) {
-        offset += g_support_offset_bias;
     }
     if (logical_tier < 0 || logical_tier >= g_n_gpus) {
         fprintf(stderr,
@@ -2324,6 +2400,13 @@ static const char *cuda_resolve_weight_ptr(const void *model_map,
      * too: the cache tier never resolves dense weights, and experts always
      * hit the strict cache above. Resident multi-GPU dispatch is
      * unaffected because all its weights sit in the selective cache. */
+    /* Support-model dense weights that the selective cache did not take:
+     * stream them from pinned host memory instead of copying them into VRAM. */
+    if (support_map) {
+        const char *pinned =
+            cuda_support_pinned_ptr(model_map, host_offset, bytes, label);
+        if (pinned) return pinned;
+    }
     if (logical_tier == 0 && physical_device == 0) {
         const char *legacy = cuda_model_range_ptr(model_map, offset, bytes,
                                                   label ? label : "model");
@@ -2794,8 +2877,12 @@ static const __half *cuda_q8_f16_ptr(
     if (g_n_gpus <= 1) {
         q8 = cuda_model_range_ptr(model_map, offset, weight_bytes, "q8_0");
     } else {
+        /* Support-model weights are keyed with the support map's bias; resolve
+         * them in the same space the residency install used. */
+        const uint64_t key = (g_support_host_base && model_map == g_support_host_base)
+                                 ? offset + g_support_offset_bias : offset;
         void *strict_ptr = NULL;
-        if (!ds4_gpu_lookup_cache_strict(offset, weight_bytes, expected_device, &strict_ptr) ||
+        if (!ds4_gpu_lookup_cache_strict(key, weight_bytes, expected_device, &strict_ptr) ||
             !strict_ptr) {
             fprintf(stderr,
                 "ds4: q8 fp16 cache miss: source bytes not in selective cache for "
@@ -3154,11 +3241,12 @@ static void cuda_model_discard_source_pages(const void *model_map, uint64_t mode
 #endif
 }
 
-static void cuda_model_drop_file_pages(uint64_t offset, uint64_t bytes) {
+static void cuda_model_drop_file_pages(int fd, uint64_t offset, uint64_t bytes) {
 #if defined(POSIX_FADV_DONTNEED)
-    if (g_model_fd < 0 || getenv("DS4_CUDA_KEEP_MODEL_PAGES") != NULL || bytes == 0) return;
-    (void)posix_fadvise(g_model_fd, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
+    if (fd <= 0 || getenv("DS4_CUDA_KEEP_MODEL_PAGES") != NULL || bytes == 0) return;
+    (void)posix_fadvise(fd, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
 #else
+    (void)fd;
     (void)offset;
     (void)bytes;
 #endif
@@ -3241,10 +3329,12 @@ static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset) {
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload,
-                                 int use_page_cache) {
+                                 int use_page_cache,
+                                 int fd) {
     *payload = (const char *)stage;
+    const int read_fd = fd > 0 ? fd : g_model_fd;
 #if defined(__linux__) && defined(O_DIRECT)
-    if (!use_page_cache &&
+    if (!use_page_cache && read_fd == g_model_fd &&
         g_model_direct_fd >= 0 && g_model_direct_align > 1 && g_model_file_size != 0) {
         const uint64_t aligned_off = cuda_round_down(offset, g_model_direct_align);
         const uint64_t delta = offset - aligned_off;
@@ -3274,7 +3364,7 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
 #else
     (void)stage_bytes;
 #endif
-    return cuda_pread_full(g_model_fd, stage, bytes, offset);
+    return cuda_pread_full(read_fd, stage, bytes, offset);
 }
 
 static void cuda_stream_selected_stage_release(void) {
@@ -3505,7 +3595,7 @@ static const char *cuda_model_range_ptr_from_fd(
         const char *payload = NULL;
         if (!cuda_model_stage_read(g_model_stage[bi], g_model_stage_bytes,
                                    offset + copied, n, &payload,
-                                   /*use_page_cache=*/0)) {
+                                   /*use_page_cache=*/0, /*fd=*/0)) {
             fprintf(stderr, "ds4: CUDA model range read failed for %s at %.2f MiB: %s\n",
                     what ? what : "weights",
                     (double)copied / 1048576.0,
@@ -3531,7 +3621,7 @@ static const char *cuda_model_range_ptr_from_fd(
             (void)cudaGetLastError();
             return NULL;
         }
-        cuda_model_drop_file_pages(offset + copied, n);
+        cuda_model_drop_file_pages(g_model_fd, offset + copied, n);
         cuda_model_discard_source_pages(model_map, g_model_registered_size, offset + copied, n);
         copied += n;
         cuda_model_load_progress_note(g_model_range_bytes + copied);
@@ -3649,6 +3739,8 @@ static void cuda_model_range_release_all(void) {
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
+        } else if (r.host_pinned) {
+            (void)cudaFreeHost(r.registered_base);
         } else if (r.device_ptr && !r.arena_allocated && !r.borrowed) {
             (void)cudaFree(r.device_ptr);
         }
@@ -5217,19 +5309,26 @@ extern "C" int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_
 
 /* Set the current CUDA device by LOGICAL tier index (0..g_n_gpus-1).
  * Maps to the physical CUDA device id stored in g_gpu[].device_id.
- * Added for multi-GPU placement scaffolding (multi-GPU CLI); first executed by
- * multi-GPU execution (follow-up). */
+ *
+ * Verify against the real current device rather than a cached tier index:
+ * scratch and cache helpers bracket their work with cudaSetDevice and restore
+ * the previous device, so bookkeeping can point at a tier the thread no longer
+ * has current. Skipping the switch on such a stale hit strands a whole graph
+ * tier's kernels and scratch on the wrong device. */
 extern "C" int ds4_gpu_set_current_device(int logical_tier) {
     if (logical_tier < 0 || logical_tier >= g_n_gpus) return -1;
-    if (!g_cuda_no_setdevice_cache && g_current_logical_tier == logical_tier) {
-        return 0;
-    }
-    if (cudaSetDevice(g_gpu[logical_tier].device_id) == cudaSuccess) {
+    const int want = g_gpu[logical_tier].device_id;
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur == want) {
         g_current_logical_tier = logical_tier;
         return 0;
     }
-    g_current_logical_tier = -1;
-    return -1;
+    if (cudaSetDevice(want) != cudaSuccess) {
+        g_current_logical_tier = -1;
+        return -1;
+    }
+    g_current_logical_tier = logical_tier;
+    return 0;
 }
 
 /* Fenced device switch for sequential cross-device pipelines (GLM
@@ -25688,6 +25787,29 @@ static void ds4_moe_kernel_timing_end(void) {
     g_moe_kernel_timing.state = 2;
 }
 
+/* Streaming expert selection table: mirrors ds4_gpu.h's
+ * ds4_gpu_stream_expert_table, which this file does not include. The field
+ * order must stay identical for the C linkage to line up. */
+typedef struct ds4_gpu_stream_expert_table {
+    const void *model_map;
+    uint64_t    model_size;
+    int         fd;
+    uint32_t    layer;
+    uint32_t    n_total_expert;
+    uint64_t    gate_offset;
+    uint64_t    up_offset;
+    uint64_t    down_offset;
+    uint64_t    gate_expert_bytes;
+    uint64_t    down_expert_bytes;
+} ds4_gpu_stream_expert_table;
+
+/* Prepare the streamed selection for one launch; see its definition. */
+static int cuda_stream_selected_cache_begin_load(
+        const ds4_gpu_stream_expert_table *table,
+        const int32_t *selected_ids,
+        uint32_t slot_count,
+        int allow_pool);
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -26132,7 +26254,7 @@ static int routed_moe_launch(
     }
     const uint64_t required_slot_count = (uint64_t)n_tokens * n_expert;
     const int logical_tier = ds4_tensor_device_idx(out);
-    const int use_stream_selected_cache =
+    int use_stream_selected_cache =
         allow_streaming &&
         g_ssd_streaming_mode &&
         g_stream_selected_cache.valid &&
@@ -26152,6 +26274,47 @@ static int routed_moe_launch(
         g_stream_selected_cache.slot_selected_tensor.ptr &&
         g_stream_selected_cache.slot_selected_tensor.bytes >=
             required_slot_count * sizeof(int32_t);
+    if (g_ssd_streaming_mode && allow_streaming &&
+        !use_stream_selected_cache &&
+        getenv("DS4_CUDA_DISABLE_MOE_SELECTED_PREPARE") == NULL) {
+        /* The prepared selection does not belong to this launch. A verify
+         * batch asks for one slot per (row, expert) pair while single-token
+         * decode keeps the cache at one token's worth, and a cache-tier hop can
+         * release it between the router and this call. Prepare it here instead
+         * of failing: a batched forward pass must be able to dispatch its
+         * experts, and the alternative is verifying token by token. */
+        ds4_gpu_stream_expert_table prep_table;
+        memset(&prep_table, 0, sizeof(prep_table));
+        prep_table.model_map = model_map;
+        prep_table.model_size = model_size;
+        prep_table.layer = layer_index;
+        prep_table.n_total_expert = n_total_expert;
+        prep_table.gate_offset = gate_offset;
+        prep_table.up_offset = up_offset;
+        prep_table.down_offset = down_offset;
+        prep_table.gate_expert_bytes = gate_expert_bytes;
+        prep_table.down_expert_bytes = down_expert_bytes;
+        prep_table.fd = cuda_stream_support_model_fd(model_map);
+        const uint64_t pairs64 = (uint64_t)n_tokens * (uint64_t)n_expert;
+        if (pairs64 != 0 && pairs64 <= UINT32_MAX &&
+            pairs64 <= SIZE_MAX / sizeof(int32_t)) {
+            /* The selection lives on the device and the load runs on the host:
+             * flush what this layer queued, read the ids, stream the experts,
+             * then reopen the command batch the caller expects. */
+            int prepped = 0;
+            std::vector<int32_t> sel((size_t)pairs64);
+            if (ds4_gpu_end_commands() != 0 &&
+                cudaMemcpy(sel.data(), selected->ptr,
+                           (size_t)pairs64 * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost) == cudaSuccess) {
+                prepped = cuda_stream_selected_cache_begin_load(
+                              &prep_table, sel.data(), (uint32_t)pairs64,
+                              n_tokens == 1) != 0;
+            }
+            if (ds4_gpu_begin_commands() == 0) prepped = 0;
+            if (prepped) use_stream_selected_cache = 1;
+        }
+    }
     if (g_ssd_streaming_mode && allow_streaming &&
         !use_stream_selected_cache) {
         fprintf(stderr,
@@ -27698,8 +27861,16 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
     return moe_ok;
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
-    (void)force_resident;
     if (mid_is_f16) *mid_is_f16 = false;
+    /* The tensors define the tier this launch belongs to. Bind that device
+     * here: the block computing them may have been entered with another
+     * device current, and kernels plus scratch must land on the tier that
+     * holds the experts. */
+    if (ds4_gpu_set_current_device(ds4_tensor_device_idx(out)) != 0) return 0;
+    /* force_resident: the DSpark draft block runs on the support tier, where
+     * the streamed expert pool (whose tables live on the primary) cannot serve
+     * compute. Its experts are resident in that tier's selective cache, so the
+     * kernels index the expert tensors directly. */
     return routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
                              gate_offset, up_offset, down_offset,
                              gate_type, down_type,
@@ -27707,7 +27878,7 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tens
                              down_expert_bytes, down_row_bytes,
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x,
-                             layer_index, n_tokens, 1, 0);
+                             layer_index, n_tokens, force_resident ? 0 : 1, 0);
 }
 
 extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
@@ -28461,18 +28632,6 @@ extern "C" int ds4_gpu_roles_probe_cuda(const int *device_filter, int filter_len
     return 0;
 }
 
-typedef struct ds4_gpu_stream_expert_table {
-    const void *model_map;
-    uint64_t    model_size;
-    uint32_t    layer;
-    uint32_t    n_total_expert;
-    uint64_t    gate_offset;
-    uint64_t    up_offset;
-    uint64_t    down_offset;
-    uint64_t    gate_expert_bytes;
-    uint64_t    down_expert_bytes;
-} ds4_gpu_stream_expert_table;
-
 /* --------------------------------------------------------------------------
  * Host pinned expert arena.
  *
@@ -28784,7 +28943,7 @@ static int cuda_host_arena_read_one(uint64_t file_offset, uint64_t bytes,
     const char *payload = NULL;
     if (!cuda_model_stage_read(g_stream_selected_stage[0],
                                g_stream_selected_stage_bytes,
-                               file_offset, bytes, &payload, 0)) {
+                               file_offset, bytes, &payload, 0, 0)) {
         return 0;
     }
     memcpy(dst, payload, (size_t)bytes);
@@ -29295,6 +29454,14 @@ static uint32_t cuda_expert_pool_slot_local(const cuda_expert_pool *p,
  * frees the big prefill table before decode needs its pool.
  */
 static int g_stream_phase;   /* 0 = none, 1 = prefill, 2 = decode */
+/* Selections at most this size are decode-shaped: eight rows of the six
+ * routed experts, which is what a verify batch produces. They share the
+ * decode pool and keep it warm; treating them as prefill would drop the pool
+ * (phase 1) and rebuild a prefill-sized table, then flush that table again on
+ * the next single-token decode — thrashing exactly when speculative decoding
+ * interleaves batches with tokens. */
+#define CUDA_STREAM_DECODE_SIZED_SLOTS 48u
+
 static void cuda_stream_phase_enter(int phase) {
     if (phase == g_stream_phase) return;
     if (phase == 1) {
@@ -29377,7 +29544,7 @@ static int cuda_stream_selected_cache_begin_load(
         slot_count == 0) {
         return 0;
     }
-    cuda_stream_phase_enter(slot_count == 6u ? 2 : 1);
+    cuda_stream_phase_enter(slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS ? 2 : 1);
     /* Release any claim a previous layer left behind uncommitted (an aborted
      * load) before this layer hands out slots; a slot mid-fill must never look
      * free to a new claim. The epoch marks the slots this load reads, so the
@@ -29505,7 +29672,7 @@ static int cuda_stream_selected_cache_begin_load(
         g_expert_pool_tokens++;   /* survives pool drop/release */
     }
     int pool_usable =
-        allow_pool && slot_count == 6u &&
+        allow_pool && slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS &&
         cuda_expert_pool_ensure(table->n_total_expert,
                                 table->gate_expert_bytes,
                                 table->down_expert_bytes,
@@ -29617,7 +29784,7 @@ static int cuda_stream_selected_cache_begin_load(
     if (slot_count == 6u && (g_stream_selected_cache.down_host_mapped || g_stream_selected_cache.up_host_mapped || g_stream_selected_cache.gate_host_mapped)) {
         cuda_stream_selected_cache_release();
     }
-    if (slot_count == 6u && pool_usable && cpu_used == 0 &&
+    if (slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS && pool_usable && cpu_used == 0 &&
         getenv("DS4_CUDA_DISABLE_POOL_INPLACE") == NULL &&
         g_expert_pool.gate_ptr[0] && g_expert_pool.up_ptr[0] &&
         g_expert_pool.down_ptr[0]) {
@@ -29771,6 +29938,9 @@ static int cuda_stream_selected_cache_begin_load(
         uint32_t n_pending = 0;
         const int admit_ok = slot_count == 6u && g_host_arena.enabled &&
                              g_host_arena.admit_threshold != UINT32_MAX;
+        /* Support-model tables (MTP/DSpark) carry their own GGUF fd; the
+         * main-model readers keep using g_model_fd. */
+        const int read_fd = table->fd > 0 ? table->fd : g_model_fd;
 
         for (uint32_t t = 0; t < table_count; t++) {
             if (pool_slot[t] >= 0) continue;
@@ -29815,19 +29985,19 @@ static int cuda_stream_selected_cache_begin_load(
                     n_pending++;
                 }
             }
-            jobs.push_back({0, table->gate_offset +
+            jobs.push_back({read_fd, table->gate_offset +
                                 (uint64_t)expert * table->gate_expert_bytes,
                             table->gate_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.gate_ptr,
                             (uint64_t)t * table->gate_expert_bytes, 0, agate,
                             admit_gate});
-            jobs.push_back({0, table->up_offset +
+            jobs.push_back({read_fd, table->up_offset +
                                 (uint64_t)expert * table->gate_expert_bytes,
                             table->gate_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.up_ptr,
                             (uint64_t)t * table->gate_expert_bytes, 0, aup,
                             admit_up});
-            jobs.push_back({0, table->down_offset +
+            jobs.push_back({read_fd, table->down_offset +
                                 (uint64_t)expert * table->down_expert_bytes,
                             table->down_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.down_ptr,
@@ -29903,7 +30073,8 @@ static int cuda_stream_selected_cache_begin_load(
             if (g_stream_keep_expert_cache == 0) {
                 for (int i = 0; i < npj; i++) {
                     if (pj[i].arena) continue;   /* no storage read to drop */
-                    cuda_model_drop_file_pages(pj[i].offset, pj[i].bytes);
+                    cuda_model_drop_file_pages(pj[i].fd, pj[i].offset,
+                                               pj[i].bytes);
                     cuda_model_discard_source_pages(table->model_map,
                                                     table->model_size,
                                                     pj[i].offset,
@@ -36172,9 +36343,10 @@ static int cuda_expert_pool_seed_one(const ds4_gpu_stream_expert_table *table,
             : g_stream_selected_upload_stream;
 
     cuda_pread_job jobs[3];
+    const int read_fd = table->fd > 0 ? table->fd : g_model_fd;
     for (int i = 0; i < 3; i++) {
         jobs[i] = (cuda_pread_job) {
-            0, offsets[i], sizes[i], g_stream_selected_stage[i],
+            read_fd, offsets[i], sizes[i], g_stream_selected_stage[i],
             g_stream_selected_stage_bytes,
             g_stream_keep_expert_cache != 0, NULL, NULL, 0, 0, NULL, NULL
         };
@@ -36316,6 +36488,13 @@ extern "C" int ds4_gpu_commit_and_wait_selected_readback(
                    label ? label : "selected readback wait");
 }
 
+extern "C" int ds4_gpu_set_support_model_fd_for_map(int fd,
+                                                   const void *model_map) {
+    g_support_model_fd = fd;
+    g_support_model_map = model_map;
+    return 1;
+}
+
 extern "C" int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map) {
     const int ok = ds4_gpu_set_model_fd(fd);
     if (ok) g_model_fd_host_base = model_map;
@@ -36434,6 +36613,12 @@ static int cuda_expert_pool_seed_ids(const ds4_gpu_stream_expert_table *table,
                                  table->down_expert_bytes, 1)) {
         return 1;
     }
+    /* The pool always lives on the primary device, but seeding can be asked
+     * for by a block computing on a support tier (the DSpark stage chain):
+     * restore the caller's device or that block's next kernels and scratch
+     * would be issued on the wrong device. */
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
     if (ds4_gpu_set_current_device(0) != 0) return 1;
     for (uint32_t i = 0; i < n; i++) {
         const int32_t expert = ids[i];
@@ -36447,6 +36632,7 @@ static int cuda_expert_pool_seed_ids(const ds4_gpu_stream_expert_table *table,
             break;
         }
     }
+    if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
     return 1;
 }
 
@@ -36528,9 +36714,13 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         (uint64_t)n_tokens * n_selected > UINT32_MAX) {
         return 0;
     }
-    cuda_stream_phase_enter(1);   /* batched prefill: free the decode pool */
+    /* Only a real prefill frees the decode pool; a verify batch is
+     * decode-shaped and rides the pool it keeps warm. */
+    const uint32_t slots = n_tokens * n_selected;
+    const int decode_sized = slots <= CUDA_STREAM_DECODE_SIZED_SLOTS;
+    cuda_stream_phase_enter(decode_sized ? 2 : 1);
     return cuda_stream_selected_cache_begin_load(
-            table, selected_ids, n_tokens * n_selected, 0);
+            table, selected_ids, slots, decode_sized);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
