@@ -5581,14 +5581,11 @@ static uint64_t ds4_engine_resolve_arena_preload_bytes(
         return opt->ssd_streaming_arena_preload_bytes < arena_bytes
             ? opt->ssd_streaming_arena_preload_bytes : arena_bytes;
     }
-    /* Half the arena, floored at 8 GB. The preload is a head start for the
-     * first tokens; whatever it does not cover fills from live reads, which is
-     * what makes the arena converge on the session's real routing. Raise it
-     * with --expert-arena-preload for a long run, lower it for a quick one. */
-    uint64_t half = arena_bytes / 2u;
-    const uint64_t floor_bytes = 8ull << 30;
-    if (half < floor_bytes) half = floor_bytes;
-    return half < arena_bytes ? half : arena_bytes;
+    /* The arena is a pool of empty slots: it starts empty and fills from live
+     * routing, so residency reflects the session instead of a ranked guess
+     * made before the first token. An explicit --expert-arena-preload still
+     * warm-starts a run whose routing is known to match the hotlist. */
+    return 0;
 }
 
 static uint64_t ds4_add_sat_u64(uint64_t a, uint64_t b) {
@@ -68343,13 +68340,6 @@ static int ds4_engine_open_internal(ds4_engine **out,
             const uint64_t want = sizes.ram_bytes;
             e->ssd_streaming_arena_bytes =
                 want > ram_headroom ? want - ram_headroom : 0;
-            /* A pool must hold every slot it was given: the preload fills it to
-             * the last slot with the popularity order, instead of the bounded
-             * half-arena seed the implicit arena uses. */
-            if (!opt->ssd_streaming_arena_preload_set) {
-                e->ssd_streaming_arena_preload_bytes =
-                    e->ssd_streaming_arena_bytes;
-            }
             fprintf(stderr,
                     "ds4: expert pool RAM tier: %.2f GiB requested, %.2f GiB "
                     "pinned (headroom %.2f GiB)\n",

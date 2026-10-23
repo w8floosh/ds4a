@@ -454,11 +454,13 @@ static void cuda_expert_pool_env_read_once(void) {
             }
         }
     }
-    /* Cascade policy. Both default to the shipped behaviour: promote on the
-     * second consecutive request of the same (layer,expert), and let the
-     * idle rule demote a slot that no token has asked for in a long while.
-     * The env overrides exist so a benchmark can isolate the two rules. */
-    g_expert_pool.admit_streak = 2;
+    /* Cascade policy. A miss is promoted on the sighting itself: the router
+     * asks for an expert because this token needs it and the slot is held for
+     * the next tokens either way, so waiting for a second consecutive request
+     * only defers work that is already justified. The idle rule demotes a slot
+     * no token has asked for in a long while. The env overrides exist so a
+     * benchmark can isolate the two rules. */
+    g_expert_pool.admit_streak = 1;
     const char *streak = getenv("DS4_CUDA_POOL_ADMIT_STREAK");
     if (streak && streak[0]) {
         const int v = atoi(streak);
@@ -984,10 +986,10 @@ static int32_t cuda_expert_pool_admit(uint32_t layer, uint32_t expert,
         }
         return p->expert_to_slot[key];
     }
-    /* Cascade admission: a first sighting is only noted, not promoted. The
-     * expert joins the best pool with room once the router asks for it on
-     * consecutive tokens, which is the reuse the measured 39%/3-token
-     * observation is made of. Hotlist seeds (fill_only) bypass the gate. */
+    /* Cascade admission: the miss is promoted now (admit_streak 1), so the
+     * expert joins the best pool with a free slot and is held for the next
+     * tokens. A larger streak is a benchmark-only gate that requires the same
+     * (layer,expert) on consecutive tokens before promoting; seeds bypass it. */
     if (!fill_only && p->admit_streak > 1u) {
         const uint64_t last = p->miss_pass[key];
         p->miss_pass[key] = p->pass;
@@ -1034,9 +1036,6 @@ static int32_t cuda_expert_pool_admit(uint32_t layer, uint32_t expert,
     p->stat_admissions++;
     return slot;
 }
-
-/* Forward declaration: loads the stashed hotlist once the pool exists. */
-static void cuda_expert_pool_flush_stash(void);
 
 /* Undo an admission whose weight load failed, so a half-filled slot is not
  * mistaken for a resident expert. */
@@ -30966,7 +30965,6 @@ static int cuda_stream_selected_cache_begin_load(
                                 table->gate_expert_bytes,
                                 table->down_expert_bytes,
                                 g_expert_pool.pass >= 2) != 0;
-    if (pool_usable) cuda_expert_pool_flush_stash();
 
     /*
      * Assign each selected expert a slot in the per-call table. Resident
@@ -37840,95 +37838,6 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) 
     g_stream_expert_bytes = bytes;
 }
 
-/* Fill pool slots from a priority-ordered expert list. A fill-only admission
- * never evicts an already-resident (hotter) expert. Seeding is a pure speed
- * cache, so read/allocation failures degrade to per-token streaming rather
- * than failing the run. */
-typedef struct {
-    int      valid;
-    ds4_gpu_stream_expert_table table;
-    uint32_t n;
-    int32_t  ids[256];
-} cuda_expert_stash;
-
-static cuda_expert_stash g_expert_stash[DS4_CUDA_EXPERT_POOL_MAX_LAYERS];
-static int g_expert_stash_flushed;
-
-/* Load the stashed hotlist into the pool once it exists. Called right after
- * the auto pool allocates, so the hottest experts are resident from the first
- * decode token instead of warming up dynamically. */
-static void cuda_expert_pool_flush_stash(void) {
-    if (g_expert_stash_flushed) return;
-    g_expert_stash_flushed = 1;
-    if (!g_expert_pool.valid || ds4_gpu_set_current_device(0) != 0) return;
-    uint32_t loaded = 0;
-    for (uint32_t L = 0; L < DS4_CUDA_EXPERT_POOL_MAX_LAYERS; L++) {
-        cuda_expert_stash *st = &g_expert_stash[L];
-        if (!st->valid) continue;
-        for (uint32_t i = 0; i < st->n; i++) {
-            const int32_t e = st->ids[i];
-            if (e < 0 || (uint32_t)e >= st->table.n_total_expert) continue;
-            const int32_t slot =
-                cuda_expert_pool_admit(L, (uint32_t)e, L, 1);
-            if (slot < 0) break;
-            if (!cuda_expert_pool_seed_one(&st->table, (uint32_t)e, slot)) {
-                cuda_expert_pool_forget(L, (uint32_t)e, slot);
-                break;
-            }
-            loaded++;
-        }
-    }
-    if (loaded != 0) {
-        fprintf(stderr, "ds4: CUDA expert pool hot-seeded %u experts at first decode\n",
-                loaded);
-    }
-}
-
-static int cuda_expert_pool_seed_ids(const ds4_gpu_stream_expert_table *table,
-                                     const int32_t *ids, uint32_t n) {
-    if (!table || !ids || n == 0 || !g_ssd_streaming_mode) return 1;
-    cuda_expert_pool_env_read_once();
-    /* Auto sizing cannot allocate before the arena settles; stash the hotlist
-     * and load it when the pool appears. */
-    if (g_expert_pool_bytes == 0 && g_expert_pool_cap < 0 &&
-        !g_expert_pool.valid) {
-        if (table->layer < DS4_CUDA_EXPERT_POOL_MAX_LAYERS) {
-            cuda_expert_stash *st = &g_expert_stash[table->layer];
-            st->valid = 1;
-            st->table = *table;
-            st->n = n > 256u ? 256u : n;
-            for (uint32_t i = 0; i < st->n; i++) st->ids[i] = ids[i];
-        }
-        return 1;
-    }
-    if (!cuda_expert_pool_ensure(table->n_total_expert,
-                                 table->gate_expert_bytes,
-                                 table->down_expert_bytes, 1)) {
-        return 1;
-    }
-    /* The pool always lives on the primary device, but seeding can be asked
-     * for by a block computing on a support tier (the DSpark stage chain):
-     * restore the caller's device or that block's next kernels and scratch
-     * would be issued on the wrong device. */
-    int prev_dev = -1;
-    (void)cudaGetDevice(&prev_dev);
-    if (ds4_gpu_set_current_device(0) != 0) return 1;
-    for (uint32_t i = 0; i < n; i++) {
-        const int32_t expert = ids[i];
-        if (expert < 0 || (uint32_t)expert >= table->n_total_expert) continue;
-        const int32_t slot =
-            cuda_expert_pool_admit(table->layer, (uint32_t)expert,
-                                   table->layer, 1);
-        if (slot < 0) break;   /* pool full: the remaining seeds are colder */
-        if (!cuda_expert_pool_seed_one(table, (uint32_t)expert, slot)) {
-            cuda_expert_pool_forget(table->layer, (uint32_t)expert, slot);
-            break;
-        }
-    }
-    if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
-    return 1;
-}
-
 __global__ static void cpu_expert_add_kernel(float *dst, const float *src,
                                              uint32_t n) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -37991,11 +37900,15 @@ extern "C" void ds4_gpu_stream_expert_cache_release_resident(void) {
     cuda_expert_pool_release();
 }
 
+/* No seeded placement: the pool is a set of empty slots that the router fills
+ * on demand, so a pre-ranked expert list has nowhere to go. Kept as a no-op
+ * entry point for the engine's call sites, which still pass their hotlist. */
 extern "C" int ds4_gpu_stream_expert_cache_seed_selected(
         const ds4_gpu_stream_expert_table *table,
         const int32_t *selected_ids,
         uint32_t n_selected) {
-    return cuda_expert_pool_seed_ids(table, selected_ids, n_selected);
+    (void)table; (void)selected_ids; (void)n_selected;
+    return 1;
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
@@ -38021,8 +37934,8 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
         const int32_t *expert_ids,
         const uint32_t *expert_priorities,
         uint32_t n_experts) {
-    (void)expert_priorities;   /* ids are already priority-ordered */
-    return cuda_expert_pool_seed_ids(table, expert_ids, n_experts);
+    (void)table; (void)expert_ids; (void)expert_priorities; (void)n_experts;
+    return 1;
 }
 
 extern "C" int ds4_gpu_argmax_tensor(
