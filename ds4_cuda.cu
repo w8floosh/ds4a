@@ -5406,7 +5406,8 @@ extern "C" int ds4_gpu_flush_commands(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
-    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC flush %.3f\n", dt / 1e6);
+    if (cuda_sync_trace_enabled())
+        fprintf(stderr, "SYNC flush %.3f\n", dt / 1e6);
     return ok;
 }
 extern "C" int ds4_gpu_end_commands(void) {
@@ -5420,7 +5421,8 @@ extern "C" int ds4_gpu_end_commands(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
-    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC end %.3f\n", dt / 1e6);
+    if (cuda_sync_trace_enabled())
+        fprintf(stderr, "SYNC end %.3f\n", dt / 1e6);
     return ok;
 }
 extern "C" int ds4_gpu_synchronize(void) {
@@ -5429,7 +5431,8 @@ extern "C" int ds4_gpu_synchronize(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
-    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC sync %.3f\n", dt / 1e6);
+    if (cuda_sync_trace_enabled())
+        fprintf(stderr, "SYNC sync %.3f\n", dt / 1e6);
     return ok;
 }
 

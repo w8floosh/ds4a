@@ -457,6 +457,28 @@ is spent in `ds4_gpu_flush_commands` / `ds4_gpu_end_commands` /
 layer, plus 2.9 s of host-side launch work inside the routed-MoE batch call.
 `DS4_CUDA_SYNC_TRACE=1` names the call site and the milliseconds for each wait.
 
+Where the time actually goes, measured on a 1194-token prompt (two chunks:
+1024 + 170 tokens):
+
+    layer 0   union 256/256 experts (6144 rows)   tier-0 alone 104.4 ms
+    layer 21  union 215/256 experts (6144 rows)   tier-0 alone  93.4 ms
+    layer 42  union 201/256 experts (6144 rows)   tier-0 alone  89.6 ms
+    chunk 2 (170 rows)  union 125-243 experts      tier-0 alone  39-71 ms
+
+The union saturates: at 1024 tokens the chunk already routes every expert of
+every layer, so a bigger chunk only amortizes the same 43 x 1.7 GiB staging
+over more rows. That is why prefill is flat from 1024 to 4096.
+
+The routed MoE runs at 0.87 TFLOP/s effective — 2.5% of the 3080 Ti's quoted
+34.7 — and it is 45% of the chunk. Every other candidate is smaller: 214
+device-wide syncs per chunk (24.4 s, i.e. the host blocked while the GPU
+computes, not idle GPU time — `DS4_CUDA_END_STREAM_SYNC=1` changes nothing),
+26 GiB of SSD traffic arriving at 11 GB/s (page cache, not the disk), and
+staging that costs 2.8 s/chunk against 13.5 s of MoE.
+
+So the split is worth 9-13% of the MoE stage (1.15-1.20x), ~5-8% end to end,
+and the only change with a multiple in it is the IQ2_XXS prefill MoE kernel
+itself. Decision pending with the user.
 Next: cut those device-wide waits in the chunk loop (batch the readahead
 handoff, drop syncs that only exist to observe a stage), then re-measure before
 revisiting the peer split — with residency as the only share the peer can take
