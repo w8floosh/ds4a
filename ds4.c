@@ -43050,11 +43050,24 @@ static uint64_t ds4_engine_streaming_transient_guard_bytes(
     return total;
 }
 
-static void ds4_engine_print_startup_memory(
-        const ds4_engine *e,
-        int               ctx_size) {
-    if (!e || ctx_size <= 0) return;
+/* Startup memory the context plan commits on the primary device for a given
+ * prefill chunk. The log line and the fit check both read this, so a chunk
+ * reduced to fit cannot print one plan and allocate another. */
+typedef struct ds4_startup_memory_plan {
+    ds4_context_memory mem;
+    uint64_t total;
+    uint64_t kv_bytes;
+    uint64_t resident_model_bytes;
+    uint64_t dynamic_expert_cache_bytes;
+    uint64_t expert_reserved_bytes;
+} ds4_startup_memory_plan;
 
+static ds4_startup_memory_plan ds4_engine_startup_memory_plan(
+        const ds4_engine *e,
+        int               ctx_size,
+        uint32_t          prefill_chunk) {
+    ds4_startup_memory_plan plan;
+    memset(&plan, 0, sizeof(plan));
     ds4_context_memory mem;
 #ifndef DS4_NO_GPU
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
@@ -43080,7 +43093,7 @@ static void ds4_engine_print_startup_memory(
 #endif
         mem = ds4_context_memory_estimate_with_prefill_mode(e->backend,
                                                             ctx_size,
-                                                            e->prefill_chunk,
+                                                            prefill_chunk,
                                                             e->ssd_streaming);
 #ifndef DS4_NO_GPU
     }
@@ -43116,6 +43129,59 @@ static void ds4_engine_print_startup_memory(
     total = ds4_add_sat_u64(total, resident_model_bytes);
     total = ds4_add_sat_u64(total, dynamic_expert_cache_bytes);
     total = ds4_add_sat_u64(total, expert_reserved_bytes);
+    plan.mem = mem;
+    plan.total = total;
+    plan.kv_bytes = kv_bytes;
+    plan.resident_model_bytes = resident_model_bytes;
+    plan.dynamic_expert_cache_bytes = dynamic_expert_cache_bytes;
+    plan.expert_reserved_bytes = expert_reserved_bytes;
+    return plan;
+}
+
+static void ds4_engine_print_startup_memory(
+        ds4_engine *e,
+        int               ctx_size) {
+    if (!e || ctx_size <= 0) return;
+
+    ds4_startup_memory_plan plan = ds4_engine_startup_memory_plan(
+            e, ctx_size, e->prefill_chunk);
+    /* The plan is what the graph is about to allocate, so it has to fit. The
+     * prefill chunk drives the KV rows and the prefill scratch; a chunk the
+     * primary cannot hold OOMs inside the graph allocator after the dense
+     * install has already committed the rest, and the failure names a tensor
+     * size rather than the chunk that implied it. Shrink the chunk here, where
+     * the estimate is exact, and say what was given back. */
+    if (e->prefill_chunk > 1u) {
+        const uint64_t floor_b = ds4_gpu_vram_headroom_bytes();
+        const int dev = e->gpu_cfg.n_gpus > 0 ? e->gpu_cfg.device_indices[0] : 0;
+        const uint64_t free_b = ds4_gpu_free_bytes(dev);
+        if (free_b != 0 && plan.total + floor_b > free_b) {
+            const uint32_t wanted = e->prefill_chunk;
+            uint32_t chunk = wanted;
+            ds4_startup_memory_plan fit = plan;
+            while (chunk > 1u && fit.total + floor_b > free_b) {
+                chunk /= 2u;
+                fit = ds4_engine_startup_memory_plan(e, ctx_size, chunk);
+            }
+            if (chunk != wanted) {
+                fprintf(stderr,
+                        "ds4: prefill chunk %u -> %u (device %d has %.2f GiB "
+                        "free; %.2f GiB plan + %.2f GiB floor does not fit)\n",
+                        wanted, chunk, dev,
+                        ds4_bytes_to_gib(free_b),
+                        ds4_bytes_to_gib(plan.total),
+                        ds4_bytes_to_gib(floor_b));
+                e->prefill_chunk = chunk;
+                plan = fit;
+            }
+        }
+    }
+    const ds4_context_memory mem = plan.mem;
+    const uint64_t kv_bytes = plan.kv_bytes;
+    const uint64_t resident_model_bytes = plan.resident_model_bytes;
+    const uint64_t dynamic_expert_cache_bytes = plan.dynamic_expert_cache_bytes;
+    const uint64_t expert_reserved_bytes = plan.expert_reserved_bytes;
+    const uint64_t total = plan.total;
 
     const bool color = ds4_log_is_tty(stderr);
     const char *green = color ? "\x1b[32m" : "";
