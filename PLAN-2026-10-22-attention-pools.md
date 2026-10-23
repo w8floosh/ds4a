@@ -418,3 +418,46 @@ last probed tier. cuBLAS handles are bound to the device they were created on,
 so the next f16 matmul failed (`status 15`) and the following kernel faulted
 with an illegal memory access. The check now restores the caller's device,
 and the same rule applies to any future probe.
+
+## §1.5 prefill expert split — measured, and not yet worth wiring
+
+`ds4_prefill_split` (ds4_gpu_roles.c) now plans the split from a capability
+score: per-device measured link bandwidth, fp16 throughput, current residency
+and VRAM room, with greedy water-filling on the min-max objective. Unit tests
+cover residency, budget pressure, and the rate score.
+
+`DS4_CUDA_PREFILL_EP_PLAN=1` prints the plan per prefill layer from the real
+streaming selection (union size, residency census, per-tier shares, and the
+predicted tier-0-only vs split time):
+
+    layer 0: union 185 experts (5406 rows), resident [0]=0 [1]=25
+             shares 160 25, tier-0 alone 81.1 ms, split 70.1 ms (1.16x)
+             t0 26.3 GB/s 34.7 TFLOPS 0.44 ms/expert; t1 3.0 GB/s 13.2 TFLOPS 2.83 ms/expert
+
+Every layer lands at 1.16–1.18x, and only because the 3060's cache tier
+already holds 12–25 of the layer's union (stride-4 hotlist residency). Any
+expert that would have to cross the link costs 2.83 ms against 0.44 ms on the
+primary, so the planner never asks for more than the resident set.
+
+End-to-end that is ~4–5% of prefill, which does not justify the wiring (per-tier
+staging slab, row-partitioned dispatch, cross-tier reduce). The profile says
+why: prefill is not compute-bound.
+
+    wait/wait_sync          7192 ms  35.6%   1003 calls   (device-wide syncs)
+    ffn/routed_moe          4185 ms  20.7%   launch 2863 ms
+    attn/output_proj        3251 ms  16.1%
+    transfer/xfer_expert_ssd 1900 ms  9.4%   10.2 GiB
+    attn/q_path             1132 ms   5.6%
+    transfer/xfer_expert_arena 35 ms   0.2%   27.8 GiB   (D2D, fast)
+
+Prefill wall clock is flat from chunk 1024 to 4096 (87–88 t/s) and drops at 512
+(71 t/s), so it is neither chunk-bound nor compute-bound: a third of the chunk
+is spent in `ds4_gpu_flush_commands` / `ds4_gpu_end_commands` /
+`ds4_gpu_synchronize`, i.e. the CPU catching up with the GPU ~23 times per
+layer, plus 2.9 s of host-side launch work inside the routed-MoE batch call.
+`DS4_CUDA_SYNC_TRACE=1` names the call site and the milliseconds for each wait.
+
+Next: cut those device-wide waits in the chunk loop (batch the readahead
+handoff, drop syncs that only exist to observe a stage), then re-measure before
+revisiting the peer split — with residency as the only share the peer can take
+for free, the split only pays once the wait is gone.

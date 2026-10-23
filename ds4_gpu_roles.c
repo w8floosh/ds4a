@@ -194,6 +194,104 @@ int ds4_gpu_roles_plan(const ds4_gpu_device_probe *probes, int n,
     return 0;
 }
 
+double ds4_prefill_expert_seconds(const ds4_prefill_device *dev,
+                                  const ds4_prefill_expert *expert,
+                                  int resident,
+                                  double efficiency) {
+    if (!dev || !expert || dev->tflops <= 0.0 || expert->flops_per_expert == 0) {
+        return 0.0;
+    }
+    const double eff = efficiency > 0.0 && efficiency <= 1.0 ? efficiency : 0.25;
+    const double math_s =
+        (double)expert->flops_per_expert / (dev->tflops * 1e12 * eff);
+    double link_s = 0.0;
+    if (!resident) {
+        /* An expert nobody can deliver is unrunnable, however fast the device
+         * is: treat an unknown link as fast (the bytes are still charged to
+         * the device that holds them) rather than as an impossible one. */
+        const double gbps = dev->link_gbps > 0.0 ? dev->link_gbps : 1000.0;
+        link_s = (double)expert->expert_bytes / (gbps * 1e9);
+    }
+    return math_s + link_s;
+}
+
+double ds4_prefill_device_rate(const ds4_prefill_device *dev,
+                               const ds4_prefill_expert *expert,
+                               double efficiency) {
+    const double s = ds4_prefill_expert_seconds(dev, expert, 0, efficiency);
+    return s > 0.0 ? 1.0 / s : 0.0;
+}
+
+int ds4_prefill_split(const ds4_prefill_device *dev, int n,
+                      const ds4_prefill_expert *expert, uint32_t n_experts,
+                      double efficiency, uint32_t *share) {
+    if (!dev || !expert || !share || n <= 0 || n > DS4_MAX_GPUS) return 1;
+    for (int i = 0; i < n; i++) share[i] = 0;
+    if (n_experts == 0 || expert->expert_bytes == 0) return 0;
+
+    /* Resident experts are not a preference but a fact: they cost link bytes
+     * only if they move, and moving them means the compute must follow them.
+     * So placement has two stages: hand every device the experts it already
+     * holds (math only), then water-fill the remainder, where each expert also
+     * pays the link of the device that takes it. */
+    int usable = 0;
+    for (int i = 0; i < n; i++) {
+        if (dev[i].tflops > 0.0) usable++;
+    }
+    if (usable == 0) {
+        share[0] = n_experts;   /* nothing measurable: one device as before */
+        return 0;
+    }
+
+    double resident_cost[DS4_MAX_GPUS], move_cost[DS4_MAX_GPUS];
+    uint64_t left = n_experts;
+    for (int i = 0; i < n; i++) {
+        resident_cost[i] = ds4_prefill_expert_seconds(&dev[i], expert, 1, efficiency);
+        move_cost[i]     = ds4_prefill_expert_seconds(&dev[i], expert, 0, efficiency);
+        if (resident_cost[i] <= 0.0) resident_cost[i] = move_cost[i];
+        if (move_cost[i] > 0.0) {
+            const uint64_t held = dev[i].resident_bytes / expert->expert_bytes;
+            uint64_t take = held < left ? held : left;
+            if (take > 0) {
+                share[i] = (uint32_t)take;
+                left -= take;
+            }
+        }
+    }
+
+    /* Water-fill the rest: each round gives the next expert to the device whose
+     * own finish time grows least, so the split converges on a balanced
+     * max-time assignment instead of a fixed ratio picked up front. */
+    while (left > 0) {
+        int best = -1;
+        double best_finish = 0.0;
+        for (int i = 0; i < n; i++) {
+            if (move_cost[i] <= 0.0) continue;
+            const uint64_t used = (uint64_t)share[i] * expert->expert_bytes;
+            /* Bytes already resident are paid for once: a device that holds
+             * part of the set fills the rest without the budget counting them
+             * twice. */
+            const uint64_t held =
+                dev[i].resident_bytes < used ? dev[i].resident_bytes : used;
+            const uint64_t extra = used + expert->expert_bytes - held;
+            if (extra > dev[i].budget_bytes) continue;
+            const double finish = (double)(share[i] + 1) * move_cost[i];
+            if (best < 0 || finish < best_finish) { best = i; best_finish = finish; }
+        }
+        if (best < 0) break;   /* every budget is full */
+        share[best]++;
+        left--;
+    }
+    /* Whatever no budget could hold stays with the first usable device, which
+     * is where the caller can still stream those experts from host memory. */
+    if (left > 0) {
+        for (int i = 0; i < n; i++) {
+            if (move_cost[i] > 0.0) { share[i] += (uint32_t)left; break; }
+        }
+    }
+    return 0;
+}
+
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 static ds4_gpu_roles g_roles_last;
 static int          g_roles_have_last;

@@ -5391,6 +5391,14 @@ extern "C" int ds4_gpu_pack_slot_rows_f32_tensor(
     return cuda_ok(cudaGetLastError(), "pack_slot_rows_f32 launch");
 }
 
+/* Names which of the three device-wide waits the prefill chunk loop spends its
+ * time in; off unless asked, and cached so the timing itself stays clean. */
+static int cuda_sync_trace_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("DS4_CUDA_SYNC_TRACE") != NULL;
+    return enabled;
+}
+
 extern "C" int ds4_gpu_begin_commands(void) { return 1; }
 extern "C" int ds4_gpu_flush_commands(void) {
     const uint64_t t0 = prof_now_ns();
@@ -5398,6 +5406,7 @@ extern "C" int ds4_gpu_flush_commands(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
+    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC flush %.3f\n", dt / 1e6);
     return ok;
 }
 extern "C" int ds4_gpu_end_commands(void) {
@@ -5411,6 +5420,7 @@ extern "C" int ds4_gpu_end_commands(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
+    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC end %.3f\n", dt / 1e6);
     return ok;
 }
 extern "C" int ds4_gpu_synchronize(void) {
@@ -5419,6 +5429,7 @@ extern "C" int ds4_gpu_synchronize(void) {
     const uint64_t dt = prof_now_ns() - t0;
     g_prof_device_wait_ns += dt;
     ds4_profiler_note_step(DS4_PSTEP_WAIT_SYNC, dt, 1, 0);
+    if (cuda_sync_trace_enabled()) fprintf(stderr, "SYNC sync %.3f\n", dt / 1e6);
     return ok;
 }
 
@@ -26918,7 +26929,14 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    down_offset;
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
+    uint32_t    n_embd;
+    uint32_t    n_ff_exp;
 } ds4_gpu_stream_expert_table;
+
+/* Implemented by the engine (ds4.c): the device whose cache tier already
+ * holds this expert, or -1. The prefill split planner prices residency with
+ * it. This file does not include ds4_gpu.h, hence the local declaration. */
+extern "C" int ds4_gpu_expert_tier_owner(uint32_t layer, uint32_t expert);
 
 /* Prepare the streamed selection for one launch; see its definition. */
 static int cuda_stream_selected_cache_begin_load(
@@ -30523,8 +30541,7 @@ static int cuda_stream_selected_ensure_i32(uint64_t count) {
             "selected-id remap");
 }
 
-static int cuda_stream_selected_ranges_valid(
-        const ds4_gpu_stream_expert_table *table) {
+static int cuda_stream_selected_ranges_valid(        const ds4_gpu_stream_expert_table *table) {
     if (!table || !table->model_map || table->model_size == 0 ||
         table->n_total_expert == 0 || table->gate_expert_bytes == 0 ||
         table->down_expert_bytes == 0) {
@@ -30650,6 +30667,128 @@ static void cuda_prof_add_pending(uint16_t layer, uint16_t expert,
         g_pend_end_dev[g_pend_end_n] = dev;
         g_pend_end_n++;
     }
+}
+
+/* §1.5 prefill expert split: the measured half.
+ *
+ * A prefill chunk routes its whole batch at once, so one layer's union of
+ * selected experts is a parallel workload that does not have to run where the
+ * dense weights live. ds4_prefill_split() decides how many experts each device
+ * should take from a rate; this gathers that rate from the installed devices -
+ * measured link bandwidth and fp16 throughput from the role probe, residency
+ * from the expert pool census, and the VRAM each tier may fill - and reports
+ * the plan. Nothing moves here: the report is what says whether a split is
+ * worth wiring on the devices the box actually has.
+ */
+/* Seconds for one tier to take `share` experts: the resident ones cost math
+ * only, the rest also cross the link into this device. */
+static double cuda_prefill_tier_seconds(const ds4_prefill_device *d,
+                                        const ds4_prefill_expert *e,
+                                        uint32_t share, double eff) {
+    const uint64_t room = e->expert_bytes ? d->resident_bytes / e->expert_bytes : 0;
+    const uint32_t resident = share < room ? share : (uint32_t)room;
+    return (double)resident * ds4_prefill_expert_seconds(d, e, 1, eff) +
+           (double)(share - resident) * ds4_prefill_expert_seconds(d, e, 0, eff);
+}
+
+static void cuda_prefill_ep_plan(const ds4_gpu_stream_expert_table *table,
+                                 const std::vector<int32_t> &ids,
+                                 uint32_t slot_count) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("DS4_CUDA_PREFILL_EP_PLAN") != NULL;
+    if (!enabled || !table || ids.empty() || slot_count == 0 ||
+        g_n_gpus < 2 || table->n_embd == 0 || table->n_ff_exp == 0 ||
+        slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS) {
+        return;
+    }
+    /* One routed expert serves its own subset of the chunk's rows, so the
+     * arithmetic per expert is one row-expert triple times that subset. */
+    const double pairs_per_expert = (double)slot_count / (double)ids.size();
+    ds4_prefill_expert expert;
+    expert.expert_bytes = table->gate_expert_bytes * 2u + table->down_expert_bytes;
+    expert.flops_per_expert = (uint64_t)(6.0 * (double)table->n_embd *
+                                         (double)table->n_ff_exp *
+                                         pairs_per_expert);
+    if (expert.expert_bytes == 0 || expert.flops_per_expert == 0) return;
+
+    ds4_gpu_device_probe probes[DS4_MAX_GPUS];
+    const int n_probes = ds4_gpu_role_probe_snapshot(probes, DS4_MAX_GPUS);
+    ds4_prefill_device dev[DS4_MAX_GPUS];
+    uint32_t resident_experts[DS4_MAX_GPUS] = {0};
+    int tiers = 0;
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    for (int t = 0; t < g_n_gpus && t < DS4_MAX_GPUS; t++) {
+        memset(&dev[t], 0, sizeof(dev[t]));
+        for (int p = 0; p < n_probes; p++) {
+            if (probes[p].device_id == g_gpu[t].device_id) {
+                dev[t].link_gbps = probes[p].pcie_bw_gbps;
+                dev[t].tflops = probes[p].fp16_tflops;
+                break;
+            }
+        }
+        /* Residency is a census, not an assumption: an expert already in this
+         * tier's pool costs the split only its math. */
+        for (size_t i = 0; i < ids.size(); i++) {
+            const uint32_t ex = (uint32_t)ids[i];
+            const int32_t slot = cuda_expert_pool_lookup(table->layer, ex);
+            if (slot >= 0 && g_expert_pool.slot_tier[slot] == t) {
+                resident_experts[t]++;
+            } else if (ds4_gpu_expert_tier_owner(table->layer, ex) ==
+                       g_gpu[t].device_id) {
+                resident_experts[t]++;
+            }
+        }
+        dev[t].resident_bytes =
+            (uint64_t)resident_experts[t] * expert.expert_bytes;
+        /* Tier 0's slab already covers the whole union, so its capacity is
+         * not a constraint on the split; a peer device has to fit its share in
+         * whatever VRAM it has left. */
+        if (t == 0) {
+            dev[t].budget_bytes = (uint64_t)ids.size() * expert.expert_bytes;
+        } else {
+            size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(g_gpu[t].device_id) == cudaSuccess &&
+                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                dev[t].budget_bytes = cuda_vram_room((uint64_t)free_b);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (dev[t].tflops > 0.0) tiers++;
+    }
+    if (prev >= 0) (void)cudaSetDevice(prev);
+    if (tiers < 2) return;
+
+    uint32_t share[DS4_MAX_GPUS] = {0};
+    const double eff = 0.25;   /* dequantizing MoE kernels, not the quoted peak */
+    if (ds4_prefill_split(dev, g_n_gpus, &expert, (uint32_t)ids.size(),
+                          eff, share) != 0) {
+        return;
+    }
+    double base_s = 0.0, split_s = 0.0;
+    for (int t = 0; t < g_n_gpus; t++) {
+        const double s = cuda_prefill_tier_seconds(&dev[t], &expert, share[t], eff);
+        if (s > split_s) split_s = s;
+    }
+    base_s = cuda_prefill_tier_seconds(&dev[0], &expert, (uint32_t)ids.size(), eff);
+    if (base_s <= 0.0) return;
+    fprintf(stderr, "ds4: prefill EP plan layer %u: union %zu experts (%u rows)",
+            table->layer, ids.size(), slot_count);
+    fprintf(stderr, ", resident");
+    for (int t = 0; t < g_n_gpus; t++) fprintf(stderr, " [%d]=%u", t, resident_experts[t]);
+    fprintf(stderr, " -> shares");
+    for (int t = 0; t < g_n_gpus; t++) fprintf(stderr, " %u", share[t]);
+    fprintf(stderr, ", tier-0 alone %.1f ms, split %.1f ms (%.2fx)",
+            base_s * 1e3, split_s * 1e3, split_s > 0.0 ? base_s / split_s : 0.0);
+    for (int t = 0; t < g_n_gpus; t++) {
+        fprintf(stderr, "; t%d link %.1f GB/s %.1f TFLOPS %.2f ms/expert, "
+                "room %u experts",
+                t, dev[t].link_gbps, dev[t].tflops,
+                ds4_prefill_expert_seconds(&dev[t], &expert, 0, eff) * 1e3,
+                (uint32_t)(dev[t].budget_bytes / expert.expert_bytes));
+    }
+    fprintf(stderr, "\n");
 }
 
 static int cuda_stream_selected_cache_begin_load(
@@ -31003,6 +31142,10 @@ static int cuda_stream_selected_cache_begin_load(
     }
     const uint64_t table_gate_bytes = alloc_count * table->gate_expert_bytes;
     const uint64_t table_down_bytes = alloc_count * table->down_expert_bytes;
+    /* Prefill's batch selection is the only place where a layer's whole expert
+     * union is known before it is staged, which is what a split placement
+     * needs; report the plan for it when asked. */
+    cuda_prefill_ep_plan(table, table_ids, slot_count);
     const int logical_tier = 0;
     const uint64_t stage_t_alloc0 = prof_now_ns();
     if (g_stream_selected_cache.aliased ||

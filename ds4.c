@@ -5354,6 +5354,11 @@ static ds4_gpu_stream_expert_table graph_stream_expert_table_make(
     table.down_offset = layer->ffn_down_exps ? layer->ffn_down_exps->abs_offset : 0;
     table.gate_expert_bytes = gate_expert_bytes;
     table.down_expert_bytes = down_expert_bytes;
+    /* dim[0] is the intermediate width and dim[1] the hidden width: the
+     * per-expert byte count above is dim[1] rows of dim[0] quantized
+     * columns, so this is the same shape the loader already multiplies. */
+    table.n_embd = layer->ffn_gate_exps ? (uint32_t)layer->ffn_gate_exps->dim[1] : 0;
+    table.n_ff_exp = layer->ffn_gate_exps ? (uint32_t)layer->ffn_gate_exps->dim[0] : 0;
     return table;
 }
 #endif
@@ -23217,6 +23222,15 @@ static int32_t  g_gpu_tier_lut[DS4_MAX_LAYER][DS4_MAX_EXPERT];
 static uint32_t g_gpu_tier_layer_count[DS4_MAX_LAYER];
 static uint64_t g_gpu_tier_bank_off[DS4_MAX_LAYER][3]; /* gate, up, down */
 static int      g_gpu_tier_ranked;
+
+/* Which device already holds an expert, or -1. The prefill split planner
+ * prices residency from this census: an expert that is already on a card
+ * costs the split only its math, one that is not has to be moved there. */
+int ds4_gpu_expert_tier_owner(uint32_t layer, uint32_t expert) {
+    if (layer >= DS4_MAX_LAYER || expert >= DS4_MAX_EXPERT) return -1;
+    if (!g_gpu_tier_ranked || g_gpu_tier_lut[layer][expert] < 0) return -1;
+    return g_gpu_tier;
+}
 
 static bool gpu_tier_ensure(uint64_t mid_dim, uint64_t out_dim) {
     if (g_gpu_tier_x) return true;

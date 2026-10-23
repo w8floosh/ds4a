@@ -173,6 +173,113 @@ static int test_kv_location_parse(void) {
     return 1;
 }
 
+/* §1.5: a lone device takes the whole layer and is the only answer a
+ * configuration can give without measuring anything. */
+static int test_prefill_split_single(void) {
+    ds4_prefill_device d[1] = {{ .link_gbps = 26.0, .tflops = 34.7,
+                                 .resident_bytes = 0, .budget_bytes = 8ull << 30 }};
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    uint32_t share[1] = {0};
+    CHECK(ds4_prefill_split(d, 1, &e, 92, 0.25, share) == 0);
+    CHECK(share[0] == 92);
+    return 1;
+}
+
+/* Two identical devices with a fast link split in half: the min-max objective
+ * is reached by balance, and the link is not the deciding cost. */
+static int test_prefill_split_balanced(void) {
+    ds4_prefill_device d[2];
+    for (int i = 0; i < 2; i++) {
+        d[i].link_gbps = 1000.0;   /* link cost ~0 next to the math */
+        d[i].tflops = 34.7;
+        d[i].resident_bytes = 0;
+        d[i].budget_bytes = 16ull << 30;
+    }
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    uint32_t share[2] = {0};
+    CHECK(ds4_prefill_split(d, 2, &e, 92, 0.25, share) == 0);
+    CHECK(share[0] + share[1] == 92);
+    CHECK(share[0] >= 45 && share[0] <= 47);
+    return 1;
+}
+
+/* A device 2.6x slower at math takes ~1/2.6 of the experts, and its slow link
+ * takes a further bite: the split is a rate ratio, not an even division. */
+static int test_prefill_split_slow_device(void) {
+    ds4_prefill_device d[2] = {
+        { .link_gbps = 26.35, .tflops = 34.7, .resident_bytes = 0, .budget_bytes = 8ull << 30 },
+        { .link_gbps =  3.04, .tflops = 13.2, .resident_bytes = 0, .budget_bytes = 8ull << 30 },
+    };
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    uint32_t share[2] = {0};
+    CHECK(ds4_prefill_split(d, 2, &e, 92, 0.25, share) == 0);
+    CHECK(share[0] + share[1] == 92);
+    CHECK(share[1] > 0 && share[1] < share[0]);
+    /* Losing 4x of the first device's rate must not leave it with less than
+     * twice the slow device's share. */
+    CHECK(share[0] >= 2 * share[1]);
+    return 1;
+}
+
+/* Resident experts are placed first and for free, so a small slow cache tier
+ * earns its share from residency alone. */
+static int test_prefill_split_resident(void) {
+    ds4_prefill_device d[2] = {
+        { .link_gbps = 26.35, .tflops = 34.7, .resident_bytes = 0, .budget_bytes = 8ull << 30 },
+        { .link_gbps =  3.04, .tflops = 13.2,
+          .resident_bytes = 32ull * 7u * 1024u * 1024u, .budget_bytes = 0 },
+    };
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    uint32_t share[2] = {0};
+    CHECK(ds4_prefill_split(d, 2, &e, 92, 0.25, share) == 0);
+    CHECK(share[1] == 32);         /* exactly what it already holds */
+    CHECK(share[0] + share[1] == 92);
+    return 1;
+}
+
+/* A budget that cannot hold more stops the water-filling for that device and
+ * the rest goes where it fits; the total is always the whole layer. */
+static int test_prefill_split_budget(void) {
+    ds4_prefill_device d[2] = {
+        { .link_gbps =  3.04, .tflops = 13.2, .resident_bytes = 0, .budget_bytes = 8ull << 30 },
+        { .link_gbps = 26.35, .tflops = 34.7, .resident_bytes = 0,
+          .budget_bytes = 10ull * 7u * 1024u * 1024u },
+    };
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    uint32_t share[2] = {0};
+    CHECK(ds4_prefill_split(d, 2, &e, 92, 0.25, share) == 0);
+    CHECK(share[1] == 10);
+    CHECK(share[0] + share[1] == 92);
+    return 1;
+}
+
+/* The capability score is an absolute rate, so a device with no throughput is
+ * worth nothing and one twice as fast is worth twice as much. */
+static int test_prefill_rate_score(void) {
+    ds4_prefill_device fast = { .link_gbps = 26.0, .tflops = 34.7,
+                                .resident_bytes = 0, .budget_bytes = 1ull << 30 };
+    ds4_prefill_device half = fast;
+    ds4_prefill_device dead = { .link_gbps = 26.0, .tflops = 0.0,
+                                .resident_bytes = 0, .budget_bytes = 1ull << 30 };
+    ds4_prefill_expert e = { .expert_bytes = 7u * 1024u * 1024u,
+                             .flops_per_expert = 3000000000ull };
+    half.tflops = 17.35;
+    const double rf = ds4_prefill_device_rate(&fast, &e, 0.25);
+    const double rh = ds4_prefill_device_rate(&half, &e, 0.25);
+    CHECK(rf > 0.0 && rh > 0.0);
+    CHECK(rf > rh * 1.5 && rf < rh * 2.5);
+    CHECK(ds4_prefill_device_rate(&dead, &e, 0.25) == 0.0);
+    /* Resident experts move no bytes, so they are strictly faster to take. */
+    CHECK(ds4_prefill_expert_seconds(&fast, &e, 1, 0.25) <
+          ds4_prefill_expert_seconds(&fast, &e, 0, 0.25));
+    return 1;
+}
+
 int main(void) {
     struct { const char *name; int (*fn)(void); } tests[] = {
         {"document_example", test_document_example},
@@ -184,6 +291,12 @@ int main(void) {
         {"chunk_override", test_chunk_override},
         {"determinism", test_determinism},
         {"kv_location_parse", test_kv_location_parse},
+        {"prefill_split_single", test_prefill_split_single},
+        {"prefill_split_balanced", test_prefill_split_balanced},
+        {"prefill_split_slow_device", test_prefill_split_slow_device},
+        {"prefill_split_resident", test_prefill_split_resident},
+        {"prefill_split_budget", test_prefill_split_budget},
+        {"prefill_rate_score", test_prefill_rate_score},
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

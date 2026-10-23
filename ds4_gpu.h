@@ -402,7 +402,17 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    down_offset;
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
+    /* Arithmetic shape of one routed expert: rows (n_embd) of the gate/up
+     * pair and its intermediate width. The backend prices a split placement
+     * from these: moving an expert costs its weight bytes, computing it costs
+     * its FLOPs, and a planner that only knows bytes cannot tell the two
+     * apart. */
+    uint32_t    n_embd;
+    uint32_t    n_ff_exp;
 } ds4_gpu_stream_expert_table;
+/* Which device's cache tier already holds (layer, expert), or -1. The prefill
+ * split planner asks this to price residency instead of assuming it. */
+int ds4_gpu_expert_tier_owner(uint32_t layer, uint32_t expert);
 /* Reset only the prompt-local eviction heuristic.  The resident SSD expert
  * cache itself is intentionally kept warm across sessions. */
 void ds4_gpu_stream_expert_cache_reset_route_hotness(void);

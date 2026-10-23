@@ -102,6 +102,57 @@ void ds4_gpu_roles_log_tson(FILE *out, const ds4_gpu_roles *r,
  * primary device. Returns one of 512/2048/4096/8192. */
 uint32_t ds4_gpu_roles_pick_chunk(uint64_t vram_free_bytes);
 
+/* §1.5 Prefill expert split.
+ *
+ * Prefill routes a whole chunk at once, so one layer's union of selected
+ * experts is tens to hundreds of experts that need not all be computed on the
+ * device that holds the dense weights. Splitting them across the configured
+ * devices costs two things per moved expert: the bytes that must cross that
+ * device's link (zero when the expert is already resident in its VRAM) and its
+ * slower math. Minimizing the slowest device is therefore a min-max problem,
+ * and the share each device takes is a property of its measured link and
+ * throughput, not of a fixed role. */
+typedef struct {
+    double   link_gbps;      /* measured pinned H2D bandwidth, GB/s (0 = unknown) */
+    double   tflops;         /* measured fp16 tensor throughput, TFLOP/s (0 = unusable) */
+    uint64_t resident_bytes; /* expert weights already in this device's VRAM */
+    uint64_t budget_bytes;   /* VRAM this device may fill with prefill experts */
+} ds4_prefill_device;
+
+/* One expert of one layer, at the chunk's row width. */
+typedef struct {
+    uint64_t expert_bytes;        /* gate + up + down, as stored */
+    uint64_t flops_per_expert;    /* 3 projections x 2 x rows x n_embd x n_ff */
+} ds4_prefill_expert;
+
+/* Seconds this device needs to take one more expert of the layer. Resident
+ * bytes are already in VRAM, so they cost math only; everything else also pays
+ * the link. efficiency scales the quoted TFLOP/s down to what a dequantizing
+ * MoE kernel actually sustains. Returns 0 when the device cannot take the
+ * expert at all (no throughput). */
+double ds4_prefill_expert_seconds(const ds4_prefill_device *dev,
+                                  const ds4_prefill_expert *expert,
+                                  int resident,
+                                  double efficiency);
+
+/* Experts per second this device absorbs, i.e. the capability score the split
+ * is planned on. Absolute (not normalized), so it also answers "is this device
+ * worth including at all". */
+double ds4_prefill_device_rate(const ds4_prefill_device *dev,
+                               const ds4_prefill_expert *expert,
+                               double efficiency);
+
+/* Fill share[n] with how many of n_experts each device takes, never exceeding
+ * its VRAM budget. Greedy water-filling on the min-max objective: each round
+ * hands the next expert to the device whose finish time grows least. Devices
+ * with zero throughput get nothing; when every device is full the remaining
+ * experts stay with the fastest device that can still hold them (and share[0]
+ * absorbs them if nobody can). Returns 0 on success, nonzero on a bad
+ * argument. */
+int ds4_prefill_split(const ds4_prefill_device *dev, int n,
+                      const ds4_prefill_expert *expert, uint32_t n_experts,
+                      double efficiency, uint32_t *share);
+
 /* Apply runtime flags to a role config parsed from the command line. Kept here
  * so the CLI, server, and bench share one parser for the --kv-cache-location
  * value forms (vram | ram | gpu:N). Returns 0 on success, nonzero on a bad
