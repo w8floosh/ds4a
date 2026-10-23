@@ -326,6 +326,12 @@ int ds4_gpu_device_cache_support_tensors(int device_id,
                                          int n_ranges,
                                          int from_main_map);
 uint64_t ds4_gpu_tier_free_vram(int logical_tier);
+/* VRAM every device keeps unallocated (default 100 MiB, env
+ * DS4_CUDA_VRAM_HEADROOM_MIB). Budgets that size themselves from free VRAM
+ * subtract this floor; ds4_gpu_vram_headroom_check logs any device found at
+ * or inside it after a named phase. Non-CUDA backends return the default. */
+uint64_t ds4_gpu_vram_headroom_bytes(void);
+void ds4_gpu_vram_headroom_check(const char *phase);
 int ds4_gpu_lookup_cache(uint64_t source_offset, uint64_t bytes,
                          int *out_device_id, void **out_device_ptr);
 int ds4_gpu_lookup_cache_device(uint64_t source_offset, uint64_t bytes);

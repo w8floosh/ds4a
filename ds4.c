@@ -146,6 +146,15 @@ uint64_t ds4_gpu_tier_free_vram(int logical_tier) {
 }
 #endif
 
+/* The VRAM floor and its phase check are CUDA memory-policy plumbing, but the
+ * shared budget code reads the floor on every backend (the --expert-pool-size
+ * headroom is one number for all of them), so non-CUDA builds answer with the
+ * same default and treat the check as a no-op. */
+#if defined(DS4_NO_GPU) || defined(__APPLE__)
+uint64_t ds4_gpu_vram_headroom_bytes(void) { return 100ull << 20; }
+void ds4_gpu_vram_headroom_check(const char *phase) { (void)phase; }
+#endif
+
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
 /* Decode-island graph capture is CUDA-only; Metal decodes eagerly. */
 int ds4_gpu_decode_graphs_supported(void) { return 0; }
@@ -66717,6 +66726,24 @@ static int engine_classify_multi_tier(ds4_engine *e, const ds4_gpu_config *cfg) 
     e->gpu_cfg = *cfg;
 
     /*
+     * Take every device's VRAM floor out of its budget before anything reads
+     * vram_bytes. This is where "always leave 100 MB free per GPU" becomes
+     * true for explicit --gpu-vram budgets too: the dense install, the KV
+     * cache, the graph scratch and the expert pool all size themselves from
+     * these numbers, so they inherit the reserve instead of each shaving its
+     * own sliver off the card's free VRAM until a decode allocation finds
+     * nothing. Zero budgets (CPU spill tiers) stay zero.
+     */
+    {
+        const size_t vram_floor = (size_t)ds4_gpu_vram_headroom_bytes();
+        for (int d = 0; d < e->gpu_cfg.n_gpus; d++) {
+            e->gpu_cfg.vram_bytes[d] =
+                e->gpu_cfg.vram_bytes[d] > vram_floor
+                    ? e->gpu_cfg.vram_bytes[d] - vram_floor : 0;
+        }
+    }
+
+    /*
      * SSD streaming uses one compute device (tier 0) and treats every other
      * configured GPU as a pinned expert-cache tier. There is no per-layer
      * placement in that mode: the model is streamed, not split, so skip the
@@ -68212,7 +68239,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     opt->expert_pool_spec, n_gpu);
             exit(2);
         }
-        const uint64_t gpu_headroom = 100ull << 20;
+        const uint64_t gpu_headroom = ds4_gpu_vram_headroom_bytes();
         for (int t = 0; t < n_gpu && t < DS4_EXPERT_POOL_MAX_TIERS; t++) {
             if (!sizes.gpu_set[t]) continue;
             const uint64_t want = sizes.gpu_bytes[t];
@@ -69422,6 +69449,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
     if (!opt->inspect_only) {
         ds4_engine_print_startup_memory(e, opt->context_size);
+        /* The install is where the dense weights, the selective cache and the
+         * expert pool claim VRAM; a device already inside its floor here can
+         * only get worse once KV and prefill scratch land, so say it now
+         * instead of letting the first decode allocate into the wall. */
+        ds4_gpu_vram_headroom_check("model install");
     }
     *out = e;
     return 0;
@@ -70735,6 +70767,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         fprintf(stderr, "ds4: [dbg] session_create done tier0_free=%.3f GiB\n",
                 (double)ds4_gpu_tier_free_vram(0) / 1073741824.0);
     }
+    ds4_gpu_vram_headroom_check("session create");
     *out = s;
     return 0;
 #endif

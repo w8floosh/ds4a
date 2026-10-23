@@ -151,6 +151,16 @@ extern "C" uint64_t ds4_gpu_tier_free_vram(int tier) {
     return (uint64_t)free_bytes;
 }
 
+/* The VRAM floor is shared engine policy (see ds4_cuda.cu); the HIP build
+ * keeps the same default so budget code behaves the same on both. */
+extern "C" uint64_t ds4_gpu_vram_headroom_bytes(void) {
+    return 100ull << 20;
+}
+
+extern "C" void ds4_gpu_vram_headroom_check(const char *phase) {
+    (void)phase;
+}
+
 extern "C" int ds4_gpu_args_probe_auto_cuda(
         const int *device_filter, int filter_len, ds4_gpu_config *out,
         size_t safety_margin_bytes, char *errbuf, size_t errbuflen) {

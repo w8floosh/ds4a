@@ -483,6 +483,49 @@ static void cuda_expert_pool_env_read_once(void) {
     }
 }
 
+/*
+ * VRAM every device keeps unallocated.
+ *
+ * Every budget in this file is derived from live free VRAM (expert pool,
+ * Q8 caches, the model slab, the auto probe), and each of them subtracting
+ * its own sliver from the same edge is how a session ends up at 10 MiB free
+ * and then dies in a mid-decode cudaMalloc with no hint of which step spent
+ * the reserve. One named floor, applied by every budget computation, keeps
+ * the card's last 100 MiB out of reach by construction and turns the
+ * exception into a logged diagnostic (ds4_gpu_vram_headroom_check) instead
+ * of an OOM three minutes later.
+ */
+#define DS4_CUDA_VRAM_HEADROOM_MIB 100
+static uint64_t g_vram_headroom_bytes;
+static int      g_vram_headroom_read;
+static int      g_vram_floor_reported;   /* already logged one crossing */
+
+extern "C" uint64_t ds4_gpu_vram_headroom_bytes(void) {
+    if (!g_vram_headroom_read) {
+        g_vram_headroom_read = 1;
+        g_vram_headroom_bytes = (uint64_t)DS4_CUDA_VRAM_HEADROOM_MIB << 20;
+        const char *env = getenv("DS4_CUDA_VRAM_HEADROOM_MIB");
+        if (env && env[0]) {
+            char *end = NULL;
+            const unsigned long v = strtoul(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 1 && v <= 4096) {
+                g_vram_headroom_bytes = (uint64_t)v << 20;
+            } else {
+                fprintf(stderr,
+                        "ds4: invalid DS4_CUDA_VRAM_HEADROOM_MIB=%s (want 1..4096); "
+                        "using %d MiB\n", env, DS4_CUDA_VRAM_HEADROOM_MIB);
+            }
+        }
+    }
+    return g_vram_headroom_bytes;
+}
+
+/* Free VRAM a budget may claim without touching the floor. */
+static uint64_t cuda_vram_room(uint64_t free_bytes) {
+    const uint64_t floor_bytes = ds4_gpu_vram_headroom_bytes();
+    return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
+}
+
 static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
     size_t free_bytes = 0, total_bytes = 0;
     if (per_expert_bytes == 0 ||
@@ -496,6 +539,8 @@ static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
     uint64_t reserve = (uint64_t)free_bytes / 8u;
     if (reserve < (64ull << 20)) reserve = 64ull << 20;
     if (reserve > (768ull << 20)) reserve = 768ull << 20;
+    const uint64_t floor_bytes = ds4_gpu_vram_headroom_bytes();
+    if (reserve < floor_bytes) reserve = floor_bytes;
     uint64_t budget = free_bytes > reserve ? (uint64_t)free_bytes - reserve : 0;
     budget -= budget / 10u;
     uint64_t slots = budget / per_expert_bytes;
@@ -1530,6 +1575,40 @@ static void cuda_decode_dispatch_env_refresh(void) {
          (_wd_prev >= 0 ? (void)cudaSetDevice(_wd_prev) : (void)0))         \
         if (cudaGetDevice(&_wd_prev) != cudaSuccess) { /* leave */ } else   \
         if (cudaSetDevice(d)           != cudaSuccess) { /* leave */ } else
+
+/* Report devices that are at or inside the floor after a phase that sizes
+ * VRAM. Silent while the reserve holds, so a healthy startup prints nothing;
+ * a line here names the phase that spent it, which is the information the
+ * bare OOM used to withhold. Restores the caller's current device: this is a
+ * probe, and leaving the context on the last tier breaks the next cuBLAS
+ * call, which is bound to the device it was created on. */
+extern "C" void ds4_gpu_vram_headroom_check(const char *phase) {
+    const uint64_t floor_bytes = ds4_gpu_vram_headroom_bytes();
+    int prev = -1;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        prev = -1;
+    }
+    for (int t = 0; t < g_n_gpus && t < DS4_MAX_GPUS; t++) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(g_gpu[t].device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        if ((uint64_t)free_b >= 2u * floor_bytes) continue;
+        fprintf(stderr,
+                "ds4: CUDA VRAM headroom: device %d free %.1f MiB after %s "
+                "(floor %.1f MiB)%s\n",
+                t, (double)free_b / 1048576.0, phase ? phase : "phase",
+                (double)floor_bytes / 1048576.0,
+                (uint64_t)free_b < floor_bytes ? ", FLOOR CROSSED" : "");
+    }
+    if (prev >= 0) (void)cudaSetDevice(prev);
+}
 
 /* =========================================================================
  * Per-device selective model cache (selective model cache).
@@ -2947,7 +3026,7 @@ static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *labe
         return 0;
     }
 
-    const uint64_t free_bytes = (uint64_t)free_b;
+    const uint64_t free_bytes = cuda_vram_room((uint64_t)free_b);
     const uint64_t total_bytes = (uint64_t)total_b;
     const uint64_t reserve_bytes = cuda_q8_f16_cache_reserve_bytes(total_bytes);
     if (request_bytes > free_bytes ||
@@ -4413,6 +4492,26 @@ extern "C" int ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int device_id,
     t->owner = 1;
     t->device_id = device_id;
     g_gpu[device_id].used_bytes += bytes;
+    /* A tensor that is required to run (KV, resident weights, graph buffers)
+     * cannot be refused to protect the floor — but the moment it crosses the
+     * floor is the moment to say so, because the next optional request will
+     * be declined and the session walks its last 100 MiB. */
+    if (!g_vram_floor_reported) {
+        size_t free_b = 0, total_b = 0;
+        WITH_DEVICE(g_gpu[device_id].device_id) {
+            if (!g_vram_floor_reported &&
+                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                (uint64_t)free_b < ds4_gpu_vram_headroom_bytes()) {
+                g_vram_floor_reported = 1;
+                fprintf(stderr,
+                        "ds4: CUDA VRAM headroom: device %d free %.1f MiB after a "
+                        "%.1f MiB tensor alloc (floor %.1f MiB), FLOOR CROSSED\n",
+                        device_id, (double)free_b / 1048576.0,
+                        (double)bytes / 1048576.0,
+                        (double)ds4_gpu_vram_headroom_bytes() / 1048576.0);
+            }
+        }
+    }
     return 0;
 }
 
@@ -5719,6 +5818,12 @@ extern "C" int ds4_gpu_device_cache_tensors(int device_id,
                 g_dev_cache_safety_mib[device_id] > 0) {
                 safety = (size_t)g_dev_cache_safety_mib[device_id] *
                          1024ull * 1024ull;
+            }
+            /* An override may shrink the safety margin, never below the
+             * device's floor: the floor is what keeps the last allocation
+             * of the session from finding zero free VRAM. */
+            if ((uint64_t)safety < ds4_gpu_vram_headroom_bytes()) {
+                safety = (size_t)ds4_gpu_vram_headroom_bytes();
             }
             const size_t need = new_bytes + safety;
             if (need > free_b) {
@@ -29489,7 +29594,13 @@ extern "C" int ds4_gpu_args_probe_auto_cuda(const int      *device_filter,
          * probe and are unaffected. */
         const size_t reserve_floor = (size_t)2ull * 1024ull * 1024ull * 1024ull;
         const size_t reserve_pct = free_b / 20u;
-        const size_t reserve = reserve_floor > reserve_pct ? reserve_floor : reserve_pct;
+        size_t reserve = reserve_floor > reserve_pct ? reserve_floor : reserve_pct;
+        /* The probe is the outermost budget decision; the per-device floor
+         * must survive it, so it is a lower bound on the reserve, not an
+         * extra subtraction further down the stack. */
+        if ((uint64_t)reserve < ds4_gpu_vram_headroom_bytes()) {
+            reserve = (size_t)ds4_gpu_vram_headroom_bytes();
+        }
         const size_t budget = free_b > reserve ? (free_b - reserve) : 0;
         (void)safety_margin_bytes;
         out->device_indices[i] = d;
@@ -30176,6 +30287,16 @@ static void *cuda_stream_selected_host_target(const void *p, uint64_t *off) {
     return NULL;
 }
 
+/* Does a staging slab of this size fit above the device's VRAM floor? */
+static int cuda_stream_selected_vram_fits(uint64_t bytes) {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return bytes <= cuda_vram_room((uint64_t)free_b);
+}
+
 static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
                                             uint64_t up_bytes,
                                             uint64_t down_bytes) {
@@ -30228,10 +30349,18 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
     const uint64_t total = gate_bytes + up_bytes + down_bytes;
     if (total > (uint64_t)SIZE_MAX) return 0;
     void *base = NULL;
-    cudaError_t err = cudaMalloc(&base, (size_t)total);
+    /* Prefill staging is an acceleration with mapped-host spill levels one
+     * branch below, so it is exactly the kind of allocation that must not
+     * spend the device floor: when the slab does not fit above it, take the
+     * spill level instead of the reserve. */
+    cudaError_t err = cudaErrorMemoryAllocation;
+    if (cuda_stream_selected_vram_fits(total)) {
+        err = cudaMalloc(&base, (size_t)total);
+    }
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cuda_derived_cache_evict_only() != 0) {
+        if (cuda_derived_cache_evict_only() != 0 &&
+            cuda_stream_selected_vram_fits(total)) {
             err = cudaMalloc(&base, (size_t)total);
         }
     }
@@ -30244,7 +30373,8 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
          * 1024-token prefill exact at larger contexts instead of failing. */
         void *gbase = NULL;
         void *gdev = NULL, *udev = NULL, *ddev = NULL;
-        if (cudaMalloc(&gbase, (size_t)(gate_bytes + up_bytes)) == cudaSuccess &&
+        if (cuda_stream_selected_vram_fits(gate_bytes + up_bytes) &&
+            cudaMalloc(&gbase, (size_t)(gate_bytes + up_bytes)) == cudaSuccess &&
             cuda_stream_selected_host_attach(
                     &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
             g_stream_selected_cache.gate_ptr = (char *)gbase;
@@ -30269,7 +30399,8 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
                                          &g_stream_selected_cache.down_host_raw);
         (void)cudaGetLastError();
 
-        if (cudaMalloc(&gbase, (size_t)gate_bytes) == cudaSuccess &&
+        if (cuda_stream_selected_vram_fits(gate_bytes) &&
+            cudaMalloc(&gbase, (size_t)gate_bytes) == cudaSuccess &&
             cuda_stream_selected_host_attach(
                     &g_stream_selected_cache.up_host_raw, &udev, up_bytes) &&
             cuda_stream_selected_host_attach(

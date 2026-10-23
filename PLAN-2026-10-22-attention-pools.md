@@ -358,3 +358,63 @@ model does not fit beside the dense weights and a 48-52 GiB pin at any context
 down to 8k (`CUDA tensor alloc failed: out of memory`, then the session backend
 fails). The trace fields are therefore covered by the unit test and by the
 legacy-MTP-shaped plumbing, and the VRAM/trace path stays untested live here.
+
+## P5 — one VRAM floor for every device
+
+Prompted by a live session that ran a 12 GB card down to 10 MiB free: the
+expert pool then reported `no spare VRAM`, Q8 fp16 caching was refused at
+0.06 GiB free, prefill staging fell back to mapped host memory, and a later
+decode-time `cudaMalloc` failed with `CUDA tensor alloc failed: out of memory`
+and took the session with it.
+
+Cause: the 100 MB headroom P2 introduced only existed inside
+`--expert-pool-size`. Everything else that sizes itself from live free VRAM
+(the auto probe, the expert pool's auto cap, the Q8 caches, the model device
+slab, the prefill staging slab) reserved its own unrelated sliver, and an
+explicit `--gpu-vram` budget had no floor at all — the dense install was free
+to fill the card to the last page.
+
+Fix: one floor, `ds4_gpu_vram_headroom_bytes()` (100 MiB, override
+`DS4_CUDA_VRAM_HEADROOM_MIB`), applied where budgets are decided rather than
+after they are spent:
+
+- engine: subtracted from every device's `vram_bytes` before the packer, the
+  dense install, KV and graph scratch read it, so the install inherits the
+  reserve under `--gpu-vram N` as well as under `auto` (streaming and
+  multi-tier both pass through this point);
+- auto probe: the floor is a lower bound on its 2 GiB / 5 % reserve;
+- expert pool auto cap: floor added to its 1/8 reserve (max 768 MiB);
+- Q8 fp16 cache budget test: judges against free VRAM minus the floor;
+- model device slab: the 2 GiB safety margin (or its env override) never
+  drops below the floor;
+- prefill staging slab: an acceleration with a mapped-host fallback, so when
+  the slab does not fit above the floor it takes the next spill level instead
+  of the reserve (`cuda_stream_selected_vram_fits`);
+- `ds4_gpu_tensor_alloc_on`: required allocations cannot be refused, so the
+  first one that leaves free VRAM under the floor logs one line naming the
+  device, the request and the remaining free VRAM;
+- `ds4_gpu_vram_headroom_check(phase)` at "model install" and "session
+  create": prints only devices at or inside twice the floor, so the log names
+  the phase that spent it instead of leaving a bare OOM.
+
+Measurements on the box, documented command (96k ctx, 52 GiB pinned arena,
+1024-token prefill, 4.6 KB prompt):
+
+| run | prefill | generation | min free VRAM sampled at 2 Hz |
+|---|---|---|---|
+| `--gpu-vram 11,11` | 87.64 t/s | 9.84 t/s | 470 MiB (dev 0), 201 MiB (dev 1) |
+| `--gpu-devices 0,1` (implicit auto) | 62.74 t/s | 9.44 t/s | — (install/session checks silent: above 2× floor) |
+| `DS4_CUDA_VRAM_HEADROOM_MIB=1024` | 16.42 t/s | 8.02 t/s | staging spills per layer, run completes |
+
+The third row is the interesting one: with a 1 GiB floor the prefill staging
+slab no longer fits, and instead of consuming the reserve it degrades to
+`gate 303 MiB in VRAM, up+down 689 MiB in mapped host memory` and the run
+finishes. Cost is real (prefill 87 -> 16 t/s because every layer stages over
+PCIe), which is the intended trade: a slow run instead of a dead one.
+
+One bug met on the way, worth recording because it constrains the check: the
+first version of `ds4_gpu_vram_headroom_check` left the CUDA context on the
+last probed tier. cuBLAS handles are bound to the device they were created on,
+so the next f16 matmul failed (`status 15`) and the following kernel faulted
+with an illegal memory access. The check now restores the caller's device,
+and the same rule applies to any future probe.
