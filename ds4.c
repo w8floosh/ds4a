@@ -42923,6 +42923,11 @@ struct ds4_engine {
     uint64_t ssd_streaming_cache_bytes;
     uint64_t ssd_streaming_arena_bytes;   /* resolved pinned arena budget */
     uint64_t ssd_streaming_arena_preload_bytes;
+    /* --expert-pool-size resolved against the real GPU tier count: VRAM
+     * budget per GPU tier (expert_pool_gpu_set == false means auto). */
+    uint64_t expert_pool_gpu_bytes[DS4_EXPERT_POOL_MAX_TIERS];
+    bool     expert_pool_gpu_set[DS4_EXPERT_POOL_MAX_TIERS];
+    int      expert_pool_gpu_tiers;
     uint64_t ssd_streaming_prefill_headroom_bytes;
     uint64_t ssd_streaming_full_layer_bytes;
     uint64_t ssd_streaming_decode_map_bytes;
@@ -68189,6 +68194,63 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_engine_resolve_arena_bytes(e->backend, opt, e->prefill_chunk);
     e->ssd_streaming_arena_preload_bytes =
         ds4_engine_resolve_arena_preload_bytes(opt, e->ssd_streaming_arena_bytes);
+    /*
+     * Resolve --expert-pool-size now that the GPU tier count is known: the
+     * list names GPU tiers best-first and the pinned RAM tier last, and both
+     * budgets keep a fixed headroom so a pool can never starve the allocations
+     * that must not fail (KV growth, prefill scratch, the kernel itself).
+     */
+    e->expert_pool_gpu_tiers = 0;
+    if (opt->expert_pool_set) {
+        const int n_gpu = e->gpu_cfg.n_gpus > 0 ? e->gpu_cfg.n_gpus : 1;
+        ds4_expert_pool_sizes sizes;
+        if (!ds4_parse_expert_pool_sizes(opt->expert_pool_spec, n_gpu, &sizes)) {
+            fprintf(stderr,
+                    "ds4: --expert-pool-size accepts comma-separated budgets from "
+                    "the best tier to RAM (auto or a GiB size each); got \"%s\" "
+                    "for %d GPU tier(s)\n",
+                    opt->expert_pool_spec, n_gpu);
+            exit(2);
+        }
+        const uint64_t gpu_headroom = 100ull << 20;
+        for (int t = 0; t < n_gpu && t < DS4_EXPERT_POOL_MAX_TIERS; t++) {
+            if (!sizes.gpu_set[t]) continue;
+            const uint64_t want = sizes.gpu_bytes[t];
+            e->expert_pool_gpu_set[t] = true;
+            e->expert_pool_gpu_bytes[t] =
+                want > gpu_headroom ? want - gpu_headroom : 0;
+            if (want != 0 && e->expert_pool_gpu_bytes[t] == 0) {
+                fprintf(stderr,
+                        "ds4: --expert-pool-size tier %d: %.2f GiB is below the "
+                        "%.2f GiB headroom; the pool is disabled on that tier\n",
+                        t, (double)want / 1073741824.0,
+                        (double)gpu_headroom / 1073741824.0);
+            }
+        }
+        e->expert_pool_gpu_tiers = n_gpu;
+        /* The RAM token is the pinned arena budget. An explicit --expert-arena
+         * still wins, because it is the older spelling of the same thing and a
+         * conflict must not silently move pinned memory. */
+        if (sizes.ram_set && !opt->ssd_streaming_arena_set) {
+            const uint64_t ram_headroom = 4ull << 30;
+            const uint64_t want = sizes.ram_bytes;
+            e->ssd_streaming_arena_bytes =
+                want > ram_headroom ? want - ram_headroom : 0;
+            /* A pool must hold every slot it was given: the preload fills it to
+             * the last slot with the popularity order, instead of the bounded
+             * half-arena seed the implicit arena uses. */
+            if (!opt->ssd_streaming_arena_preload_set) {
+                e->ssd_streaming_arena_preload_bytes =
+                    e->ssd_streaming_arena_bytes;
+            }
+            fprintf(stderr,
+                    "ds4: expert pool RAM tier: %.2f GiB requested, %.2f GiB "
+                    "pinned (headroom %.2f GiB)\n",
+                    (double)want / 1073741824.0,
+                    (double)e->ssd_streaming_arena_bytes / 1073741824.0,
+                    (double)ram_headroom / 1073741824.0);
+        }
+    }
     if (e->ssd_streaming) {
         fprintf(stderr,
                 "ds4: host RAM: reserving %.2f GiB for the kernel and this "
@@ -68664,6 +68726,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
                  * model-range upload). One device = the packer is the core
                  * placement; two or more = this install is.
                  */
+                /* Publish the model fd before the first bespoke install. The
+                 * backend derives its O_DIRECT handle from it; without it every
+                 * installed byte also leaves a page-cache copy in RAM that the
+                 * arena budget never sees and that madvise/fadvise cannot drop
+                 * while the mapping is alive. */
+                (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
                 if (e->gpu_cfg.n_gpus > 1 &&
                     getenv("DS4_CUDA_NO_DENSE_RESIDENT") == NULL) {
                     const int primary_dev = e->gpu_cfg.n_gpus >= 1
@@ -69021,6 +69089,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
          * Runs after the weights and the model fd are in place, and only for
          * SSD streaming, where a host read otherwise gates the link. */
         if (e->ssd_streaming) {
+            /* Place the per-device routed-expert slot pools before the host
+             * arena is seeded: the pool's hot set is what the arena leaves
+             * out, so the two budgets cannot overlap. */
+            if (e->backend == DS4_BACKEND_CUDA) {
+                for (int t = 0; t < DS4_EXPERT_POOL_MAX_TIERS; t++) {
+                    (void)ds4_gpu_set_expert_pool_bytes(
+                            t, e->expert_pool_gpu_bytes[t],
+                            e->expert_pool_gpu_set[t]);
+                }
+            }
             (void)metal_graph_seed_host_expert_arena(
                     &e->model, &e->weights,
                     e->ssd_streaming_arena_bytes,
@@ -70136,6 +70214,38 @@ static void ds4_format_len_hist(
     }
 }
 
+/* Hand the speculative-cycle counters to the profiler, which prints them apart
+ * from ordinary tokens: a decode-rate change then reads as acceptance and
+ * verify cost, not as a slower target model. Runs at session teardown, before
+ * the profile dump is written. */
+static void ds4_session_publish_dspark_stats(const ds4_session *s) {
+    if (!s) return;
+    const ds4_dspark_spec_stats *st = &s->dspark_stats;
+    if (st->cycles == 0) return;
+    ds4_profiler_spec_stats out;
+    memset(&out, 0, sizeof(out));
+    out.valid = 1;
+    out.dspark = s->engine->support_kind == DS4_SUPPORT_DSPARK ? 1 : 0;
+    out.draft_width = (uint32_t)s->dspark_draft_len;
+    out.cycles = st->cycles;
+    out.proposed = st->proposed_tokens;
+    out.accepted = st->accepted_draft_tokens;
+    out.scheduler_skips = st->scheduler_skips;
+    out.no_draft = st->no_draft;
+    out.no_room = st->no_room;
+    out.invalid_draft = st->invalid_draft;
+    out.propose_ms = st->propose_ms;
+    out.verify_ms = st->verify_ms;
+    out.verify_upload_ms = st->verify_upload_ms;
+    out.verify_layer_ms = st->verify_layer_ms;
+    out.verify_head_ms = st->verify_head_ms;
+    out.verify_read_ms = st->verify_read_ms;
+    out.cycle_ms = st->total_ms;
+    out.target_ms = st->target_ms;
+    out.saved_ms = st->saved_ms;
+    ds4_profiler_set_speculation(&out);
+}
+
 static void ds4_session_print_dspark_stats(const ds4_session *s) {
     if (!s || !ds4_dspark_stats_enabled()) return;
     const ds4_dspark_spec_stats *st = &s->dspark_stats;
@@ -70649,6 +70759,7 @@ void ds4_session_free(ds4_session *s) {
         s->tp_session_id = 0;
     }
 #ifndef DS4_NO_GPU
+    ds4_session_publish_dspark_stats(s);
     ds4_session_print_dspark_stats(s);
 #endif
     ds4_dist_session_free(s->distributed);

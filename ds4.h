@@ -168,6 +168,12 @@ typedef struct {
      * "off", instead of the host-memory default. */
     bool ssd_streaming_arena_set;
     bool ssd_streaming_arena_preload_set;
+    /* --expert-pool-size: routed-expert slot budgets, best tier first, RAM
+     * last, as written. Parsed once the GPU tier count is known. */
+    const char *expert_pool_spec;
+    bool expert_pool_set;
+    /* Deprecated --expert-arena: RAM tier only, warned about once. */
+    bool expert_arena_deprecated_warned;
     bool inspect_only;
     /* Multi-GPU placement uses this to price per-layer KV storage. */
     int placement_ctx_hint;

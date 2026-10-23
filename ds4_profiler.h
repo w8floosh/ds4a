@@ -85,6 +85,64 @@ typedef struct {
     ds4_profiler_device dev[DS4_PROFILER_MAX_DEV];
 } ds4_profiler_stats;
 
+/*
+ * VRAM expert-slot pool: one pool per GPU tier, holding the (layer, expert)
+ * slots the router fills with the experts it actually selects. Reported per
+ * tier so a run shows which card holds what, and how the cascade behaved:
+ * admissions after a repeat request, evictions, idle demotions, and how often
+ * the deferred first sighting kept a one-shot expert out of VRAM.
+ */
+#define DS4_PROFILER_POOL_MAX_TIERS 16
+typedef struct {
+    int      valid;
+    int      n_tiers;
+    uint32_t slots_cap;
+    uint32_t slots_used;
+    uint32_t slots_free;
+    uint32_t admit_streak;      /* consecutive requests needed to promote */
+    uint32_t idle_tokens;       /* idle window before a slot is demoted */
+    uint64_t bytes;             /* VRAM held by every tier together */
+    uint64_t admissions;
+    uint64_t evictions;
+    uint64_t idle_demotions;
+    uint64_t deferred_first_sightings;
+    uint64_t hit_lookups;
+    uint64_t hit_hits;
+    int      tier_device[DS4_PROFILER_POOL_MAX_TIERS];
+    uint32_t tier_slots[DS4_PROFILER_POOL_MAX_TIERS];
+    uint64_t tier_bytes[DS4_PROFILER_POOL_MAX_TIERS];
+} ds4_profiler_pool_stats;
+
+/* Speculative cycles behind the current decode rate: the profiler reports them
+ * apart from ordinary tokens so a decode-rate change can be attributed to
+ * acceptance and verify cost instead of to the target model. */
+typedef struct {
+    int      valid;
+    int      dspark;            /* 1 = DSpark support model, 0 = MTP legacy */
+    uint32_t draft_width;       /* configured draft block size */
+    uint64_t cycles;
+    uint64_t proposed;
+    uint64_t accepted;
+    uint64_t scheduler_skips;
+    uint64_t no_draft;
+    uint64_t no_room;
+    uint64_t invalid_draft;
+    double   propose_ms;
+    double   verify_ms;
+    double   verify_upload_ms;
+    double   verify_layer_ms;
+    double   verify_head_ms;
+    double   verify_read_ms;
+    double   cycle_ms;
+    double   target_ms;
+    double   saved_ms;
+} ds4_profiler_spec_stats;
+
+void ds4_profiler_set_expert_pool(const ds4_profiler_pool_stats *st);
+void ds4_profiler_set_speculation(const ds4_profiler_spec_stats *st);
+const ds4_profiler_pool_stats *ds4_profiler_expert_pool(void);
+const ds4_profiler_spec_stats *ds4_profiler_speculation(void);
+
 /* Resident non-routed weight categories (embedding, router, ...). */
 #define DS4_PROFILER_DENSE_CATS 10
 typedef struct {

@@ -103,8 +103,14 @@ VRAM** (the Least-Stale resident pool) at once:
 The pool partitions one global slot namespace by tier (`slot_base`/`slot_cap`)
 and records each slot's owning tier. On decode a hit on a secondary tier is
 served with a peer copy of that expert's gate/up/down into the tier-0 per-call
-table; a miss is uploaded into the table and promoted into a slot on whichever
-tier has room. Compute stays on tier 0, so the proven single-device streaming
+table; a miss is uploaded into the table and promoted into a slot on the best
+tier that still has one, and only when every tier is full does it take the
+victim of the best tier that has any — a promotion never lands on a slower card
+while a faster one has room. Admissions need two consecutive requests (a first
+sighting is only noted, because ~39% of the experts selected for a token are
+still selected three tokens later), victims are the least-used among equally
+stale slots, and a slot idle past `DS4_CUDA_POOL_IDLE_TOKENS` is demoted first.
+An eviction falls back to the pinned host arena, which is the RAM tier. Compute stays on tier 0, so the proven single-device streaming
 kernels are unchanged. Secondary tiers are only admitted when the peer path to
 tier 0 was validated at startup; if peer access is unavailable the pool simply
 stays on tier 0 and behavior is exactly the single-GPU streaming path. Startup
@@ -124,8 +130,14 @@ uploaded with a single DMA and no file read, and the kernel cannot take it back.
 
 ```sh
 ./ds4 --cuda --ssd-streaming --gpu-devices 0,1 \
-  --expert-arena 40GB --ctx 32768
+  --expert-pool-size auto,40GB --ctx 32768
 ```
+
+`--expert-pool-size` sizes every tier in one place, best first and the pinned RAM
+tier last: `auto,40GB` means "size each GPU pool from the VRAM left at first
+decode, pin 40 GB". GPU tokens are rounded down to whole slots and keep 100 MB of
+headroom; the RAM token keeps 4 GB. `--expert-arena 40GB` still works, warns once
+and keeps its old RAM-only meaning; `--expert-arena 0` disables the pin.
 
 Omitted, the arena defaults to 7/8 of the host RAM left after reserving a kernel/process headroom of a
 few GB (1/16 of physical memory, floored at 2 GB, capped at 8 GB) and subtracting the graph/KV estimate.

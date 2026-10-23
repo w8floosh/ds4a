@@ -2301,7 +2301,15 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.ssd_streaming_preload_experts = (uint32_t)v;
         } else if (!strcmp(arg, "--expert-arena")) {
             /* Pinned host expert arena budget. Omitted = host-memory default;
-             * 0 disables it; NGB pins that much non-pageable host memory. */
+             * 0 disables it; NGB pins that much non-pageable host memory.
+             * Deprecated in favour of --expert-pool-size's RAM token, which
+             * names every tier in one place. */
+            if (!c.engine.expert_arena_deprecated_warned) {
+                c.engine.expert_arena_deprecated_warned = true;
+                fprintf(stderr,
+                        "ds4: --expert-arena is deprecated; use "
+                        "--expert-pool-size (last token is the pinned RAM tier)\n");
+            }
             const char *v = need_arg(&i, argc, argv, arg);
             if (!strcmp(v, "0")) {
                 c.engine.ssd_streaming_arena_set = true;
@@ -2327,6 +2335,13 @@ static cli_config parse_options(int argc, char **argv) {
             } else {
                 c.engine.ssd_streaming_arena_preload_set = true;
             }
+        } else if (!strcmp(arg, "--expert-pool-size")) {
+            /* Routed-expert slot budgets, best tier first, pinned RAM last.
+             * The GPU tier count is not known until devices are probed, so the
+             * list is kept as written and validated against the real tier count
+             * when the engine resolves its placement. */
+            c.engine.expert_pool_spec = need_arg(&i, argc, argv, arg);
+            c.engine.expert_pool_set = true;
         } else if (!strcmp(arg, "--tui")) {
             c.tui = true;
             c.tui_explicit = true;

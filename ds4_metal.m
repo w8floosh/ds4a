@@ -18024,6 +18024,16 @@ int ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(
 static uint64_t g_host_arena_budget_bytes;
 static uint64_t g_host_arena_expert_bytes;
 
+/* The routed-expert slot pool is a CUDA streaming device: Metal keeps its
+ * experts in the unified-memory cache, where a VRAM-resident slot bank would
+ * buy nothing. Accept the call so the engine can stay backend-agnostic. */
+int ds4_gpu_set_expert_pool_bytes(int tier, uint64_t bytes, int set) {
+    (void)tier;
+    (void)bytes;
+    (void)set;
+    return 0;
+}
+
 int ds4_gpu_host_arena_configure(uint64_t bytes,
                                  uint64_t gate_expert_bytes,
                                  uint64_t down_expert_bytes) {

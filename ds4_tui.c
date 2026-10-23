@@ -1685,6 +1685,43 @@ static void build_overview(ds4_tui *t) {
                 doc_line(&br->doc, ST_GRAY,
                          "  admission off: the preload filled the pin");
         }
+        /* The VRAM expert pool holds what the router actually selects, so its
+         * fill and cascade counters are the live answer to "is the cascade
+         * paying off", not just how much VRAM is left. */
+        {
+            const ds4_profiler_pool_stats *ps = ds4_profiler_expert_pool();
+            if (ps->valid) {
+                char pb[24];
+                ds4_profiler_format_bytes(pb, sizeof(pb), ps->bytes);
+                const double hit = ps->hit_lookups
+                    ? 100.0 * (double)ps->hit_hits / (double)ps->hit_lookups
+                    : 0.0;
+                doc_line(&br->doc, ST_NORMAL,
+                         "  vram pool %u/%u slots, %s, admit x%u",
+                         ps->slots_used, ps->slots_cap, pb, ps->admit_streak);
+                doc_line(&br->doc, ST_GRAY,
+                         "  hit %.1f%%, %llu admissions, %llu evictions",
+                         hit, (unsigned long long)ps->admissions,
+                         (unsigned long long)ps->evictions);
+                doc_line(&br->doc, ST_GRAY,
+                         "  %llu idle demotions, %llu deferred firsts",
+                         (unsigned long long)ps->idle_demotions,
+                         (unsigned long long)ps->deferred_first_sightings);
+            }
+        }
+        {
+            const ds4_profiler_spec_stats *ss = ds4_profiler_speculation();
+            if (ss->valid && ss->cycles) {
+                const double acc = ss->proposed
+                    ? 100.0 * (double)ss->accepted / (double)ss->proposed : 0.0;
+                const double per_cycle = (double)(ss->accepted + ss->cycles) /
+                                         (double)ss->cycles;
+                doc_line(&br->doc, ST_GRAY,
+                         "  %s x%u: %.2f tok/cycle, %.1f%% accepted",
+                         ss->dspark ? "dspark" : "mtp", ss->draft_width,
+                         per_cycle, acc);
+            }
+        }
         doc_line(&bd->doc, ST_TITLE, " Devices and storage (live)");
         for (int i = 0; i < v->dev_n; i++) {
             const ds4_prof_dev_state *dev = &v->dev[i];

@@ -33,6 +33,38 @@ void ds4_gpu_profiler_stats(ds4_profiler_stats *out) {
 }
 void ds4_gpu_profiler_init(void) {}
 void ds4_gpu_set_streaming_expert_type_name(const char *name) { (void)name; }
+#endif
+/* Pool and speculative-cycle facts pushed by the backend and the engine. They
+ * are plain snapshots: the writer owns no device state, so a report can be
+ * produced after the session is gone. */
+static ds4_profiler_pool_stats g_pool_stats;
+static ds4_profiler_spec_stats g_spec_stats;
+
+void ds4_profiler_set_expert_pool(const ds4_profiler_pool_stats *st) {
+    if (!st) {
+        memset(&g_pool_stats, 0, sizeof(g_pool_stats));
+        return;
+    }
+    g_pool_stats = *st;
+}
+
+void ds4_profiler_set_speculation(const ds4_profiler_spec_stats *st) {
+    if (!st) {
+        memset(&g_spec_stats, 0, sizeof(g_spec_stats));
+        return;
+    }
+    g_spec_stats = *st;
+}
+
+const ds4_profiler_pool_stats *ds4_profiler_expert_pool(void) {
+    return &g_pool_stats;
+}
+
+const ds4_profiler_spec_stats *ds4_profiler_speculation(void) {
+    return &g_spec_stats;
+}
+
+#if defined(DS4_NO_GPU) || defined(__APPLE__) || defined(DS4_ROCM_BUILD)
 void ds4_gpu_profiler_set_device_resident(int device_id, uint64_t dense_bytes,
                                           uint32_t expert_entries,
                                           uint64_t expert_bytes) {
@@ -2039,6 +2071,71 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
                  : "admission is off, so they stay free");
     } else {
         jraw(&o, "  expert arena: not configured\n");
+    }
+
+    /* GPU expert-slot pools: one per tier, filled by the router. The tier table
+     * is what shows the cascade: which card holds what, and whether admissions
+     * came from repeat requests instead of first sightings. */
+    {
+        const ds4_profiler_pool_stats *ps = ds4_profiler_expert_pool();
+        if (ps->valid) {
+            char tot[32], byt[32];
+            ds4_profiler_format_bytes(tot, sizeof(tot), ps->bytes);
+            const double hit = ps->hit_lookups
+                ? 100.0 * (double)ps->hit_hits / (double)ps->hit_lookups : 0.0;
+            jfmt(&o, "  gpu expert pool: %u slots (%u used, %u free) across %d "
+                     "tier(s), %s VRAM, admit x%u, idle %u tokens\n",
+                 ps->slots_cap, ps->slots_used, ps->slots_free, ps->n_tiers,
+                 tot, ps->admit_streak, ps->idle_tokens);
+            jfmt(&o, "  pool cascade: hit rate %.1f%% (%llu/%llu), %llu "
+                     "admissions, %llu evictions, %llu idle demotions, %llu "
+                     "deferred first sightings\n",
+                 hit,
+                 (unsigned long long)ps->hit_hits,
+                 (unsigned long long)ps->hit_lookups,
+                 (unsigned long long)ps->admissions,
+                 (unsigned long long)ps->evictions,
+                 (unsigned long long)ps->idle_demotions,
+                 (unsigned long long)ps->deferred_first_sightings);
+            for (int t = 0; t < ps->n_tiers; t++) {
+                ds4_profiler_format_bytes(byt, sizeof(byt), ps->tier_bytes[t]);
+                jfmt(&o, "    tier %d dev %d: %u slots, %s\n",
+                     t, ps->tier_device[t], ps->tier_slots[t], byt);
+            }
+        } else {
+            jraw(&o, "  gpu expert pool: not configured (experts stream per "
+                     "token)\n");
+        }
+    }
+
+    /* Speculative cycles: reported apart from ordinary tokens so a decode-rate
+     * change is attributable to acceptance and verify cost. */
+    {
+        const ds4_profiler_spec_stats *ss = ds4_profiler_speculation();
+        if (ss->valid && ss->cycles != 0) {
+            const double acc = ss->proposed
+                ? 100.0 * (double)ss->accepted / (double)ss->proposed : 0.0;
+            const double per_cycle = ss->cycles
+                ? (double)(ss->accepted + ss->cycles) / (double)ss->cycles : 0.0;
+            jfmt(&o, "  speculation: %s, draft width %u, %llu cycles, "
+                     "%llu proposed, %llu accepted (%.2f%%), %.3f tokens/cycle\n",
+                 ss->dspark ? "DSpark" : "MTP", ss->draft_width,
+                 (unsigned long long)ss->cycles,
+                 (unsigned long long)ss->proposed,
+                 (unsigned long long)ss->accepted, acc, per_cycle);
+            jfmt(&o, "  speculation time (ms): propose %.3f, verify %.3f "
+                     "(upload %.3f, layer %.3f, head %.3f, read %.3f), "
+                     "cycle %.3f, target %.3f, saved %.3f\n",
+                 ss->propose_ms, ss->verify_ms, ss->verify_upload_ms,
+                 ss->verify_layer_ms, ss->verify_head_ms, ss->verify_read_ms,
+                 ss->cycle_ms, ss->target_ms, ss->saved_ms);
+            jfmt(&o, "  speculation skips: %llu scheduler, %llu no-draft, "
+                     "%llu no-room, %llu invalid\n",
+                 (unsigned long long)ss->scheduler_skips,
+                 (unsigned long long)ss->no_draft,
+                 (unsigned long long)ss->no_room,
+                 (unsigned long long)ss->invalid_draft);
+        }
     }
 
     report_stage_table(&o, &v, DS4_PREC_DECODE_TOKEN, dtok, "token");

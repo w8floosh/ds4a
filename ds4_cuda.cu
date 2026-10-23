@@ -279,6 +279,7 @@ typedef struct {
     int      device[DS4_MAX_GPUS];      /* cuda device id per tier */
     uint32_t slot_base[DS4_MAX_GPUS];   /* first global slot of tier t */
     uint32_t slot_cap[DS4_MAX_GPUS];
+    uint32_t tier_used[DS4_MAX_GPUS];   /* slots of tier t already handed out */
     char    *gate_ptr[DS4_MAX_GPUS];
     char    *up_ptr[DS4_MAX_GPUS];
     char    *down_ptr[DS4_MAX_GPUS];
@@ -291,6 +292,19 @@ typedef struct {
     int8_t  *slot_tier;           /* [slots_cap] tier owning the slot */
     uint64_t *slot_token;         /* decode-call counter of last use */
     uint64_t *slot_pass;          /* forward-pass index of last use */
+    uint32_t *slot_uses;          /* how many times the slot served a hit */
+    /* Admission policy. The router selects six experts per layer per token;
+     * ~39% of them are still selected three tokens later, so a promotion on
+     * first sight spends the pool on experts that never come back. The
+     * cascade therefore notes the request and promotes only after the expert
+     * is asked for on consecutive tokens. */
+    uint64_t *miss_pass;          /* [n_layer*n_total_expert] last miss token */
+    uint32_t  admit_streak;       /* consecutive requests needed to promote */
+    uint32_t  idle_tokens;        /* demote a slot idle this many tokens (0=off) */
+    uint64_t  stat_admissions;
+    uint64_t  stat_evictions;
+    uint64_t  stat_streak_blocked;
+    uint64_t  stat_idle_evictions;
     uint64_t pass;                /* current forward-pass index */
     int      policy;              /* 0 = LRU, 1 = least-stale */
     uint64_t stat_lookups;        /* distinct selected experts asked of the pool */
@@ -305,6 +319,14 @@ static int      g_expert_pool_auto;       /* env selected auto sizing */
 static int      g_expert_pool_cooldown;   /* dropped by OOM, waiting to re-arm */
 static uint64_t g_expert_pool_tokens;     /* monotonic decode-token counter */
 static uint64_t g_expert_pool_drop_tokens;
+/* --expert-pool-size: VRAM budget for expert slots, per GPU tier, resolved by
+ * the engine once the core allocations are in place. Kept separate from the env
+ * path so an explicit CLI value always wins over DS4_CUDA_STREAM_RESIDENT. */
+static uint64_t g_expert_pool_bytes_opt[DS4_MAX_GPUS];
+static int      g_expert_pool_bytes_opt_set[DS4_MAX_GPUS];
+
+static void cuda_expert_pool_publish_stats(void);
+static void cuda_expert_pool_log_batch(void);
 
 static void cuda_expert_pool_release(void) {
     cuda_expert_pool *p = &g_expert_pool;
@@ -317,10 +339,18 @@ static void cuda_expert_pool_release(void) {
                 100.0 * (double)p->stat_hits / (double)p->stat_lookups,
                 (unsigned long long)p->stat_hits,
                 (unsigned long long)p->stat_lookups);
+        fprintf(stderr,
+                "ds4: CUDA expert pool cascade: %llu admissions, %llu evictions "
+                "(%llu idle-demoted), %llu deferred first sightings\n",
+                (unsigned long long)p->stat_admissions,
+                (unsigned long long)p->stat_evictions,
+                (unsigned long long)p->stat_idle_evictions,
+                (unsigned long long)p->stat_streak_blocked);
     }
     /* If the selected cache borrowed these slabs (in-place expert fast path),
      * invalidate it before the memory goes away so the next load rebuilds
      * instead of reading freed pool slots. */
+    if (p->valid) cuda_expert_pool_publish_stats();
     if (g_stream_selected_cache.aliased) cuda_stream_selected_cache_invalidate();
     for (int t = 0; t < DS4_MAX_GPUS; t++) {
         if (!p->gate_ptr[t] && !p->up_ptr[t] && !p->down_ptr[t]) continue;
@@ -339,7 +369,16 @@ static void cuda_expert_pool_release(void) {
     free(p->slot_tier);
     free(p->slot_token);
     free(p->slot_pass);
-    memset(p, 0, sizeof(*p));
+    free(p->slot_uses);
+    free(p->miss_pass);
+    /* Keep the policy knobs across a drop/re-arm: the env was read once. */
+    {
+        const uint32_t streak = p->admit_streak;
+        const uint32_t idle = p->idle_tokens;
+        memset(p, 0, sizeof(*p));
+        p->admit_streak = streak;
+        p->idle_tokens = idle;
+    }
 }
 
 /* Number of decode tokens to wait before re-arming an auto pool that was
@@ -371,6 +410,13 @@ static uint64_t cuda_expert_pool_bytes(void) {
         b += p->gate_capacity[t] + p->up_capacity[t] + p->down_capacity[t];
     }
     return b;
+}
+
+extern "C" int ds4_gpu_set_expert_pool_bytes(int tier, uint64_t bytes, int set) {
+    if (tier < 0 || tier >= DS4_MAX_GPUS) return 0;
+    g_expert_pool_bytes_opt[tier] = bytes;
+    g_expert_pool_bytes_opt_set[tier] = set;
+    return 1;
 }
 
 static void cuda_expert_pool_env_read_once(void) {
@@ -408,8 +454,33 @@ static void cuda_expert_pool_env_read_once(void) {
             }
         }
     }
+    /* Cascade policy. Both default to the shipped behaviour: promote on the
+     * second consecutive request of the same (layer,expert), and let the
+     * idle rule demote a slot that no token has asked for in a long while.
+     * The env overrides exist so a benchmark can isolate the two rules. */
+    g_expert_pool.admit_streak = 2;
+    const char *streak = getenv("DS4_CUDA_POOL_ADMIT_STREAK");
+    if (streak && streak[0]) {
+        const int v = atoi(streak);
+        if (v >= 1 && v <= 64) g_expert_pool.admit_streak = (uint32_t)v;
+    }
+    g_expert_pool.idle_tokens = 512;
+    const char *idle = getenv("DS4_CUDA_POOL_IDLE_TOKENS");
+    if (idle && idle[0]) {
+        const int v = atoi(idle);
+        if (v >= 0) g_expert_pool.idle_tokens = (uint32_t)v;
+    }
     /* Auto only when no explicit slot count or byte budget was requested. */
     g_expert_pool_auto = (g_expert_pool_cap < 0 && g_expert_pool_bytes == 0);
+    /* --expert-pool-size is authoritative over the diagnostic env. A tier that
+     * was not named keeps the auto policy, so a partial list is legal. */
+    for (int t = 0; t < DS4_MAX_GPUS; t++) {
+        if (!g_expert_pool_bytes_opt_set[t]) continue;
+        g_expert_pool_cap = g_expert_pool_bytes_opt[t] ? -1 : 0;
+        g_expert_pool_bytes = 0;
+        g_expert_pool_auto = 0;
+        break;
+    }
 }
 
 static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
@@ -532,10 +603,24 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
         }
         g_expert_pool_cooldown = 0;
     }
-    if (g_expert_pool_cap == 0 || n_total_expert == 0 ||
-        gate_bytes == 0 || down_bytes == 0 ||
+    if (n_total_expert == 0 || gate_bytes == 0 || down_bytes == 0 ||
         gate_bytes > UINT64_MAX / 2u) {
         return 0;
+    }
+    /* Off when every tier was explicitly disabled, or when the env turned the
+     * pool off globally. */
+    {
+        int any_budget = (g_expert_pool_cap != 0);
+        if (g_expert_pool_cap == 0) {
+            for (int t = 0; t < DS4_MAX_GPUS; t++) {
+                if (g_expert_pool_bytes_opt_set[t] &&
+                    g_expert_pool_bytes_opt[t] != 0) {
+                    any_budget = 1;
+                    break;
+                }
+            }
+        }
+        if (!any_budget) return 0;
     }
     const uint64_t per_expert = gate_bytes * 2u + down_bytes;
     const uint32_t key_count = DS4_CUDA_EXPERT_POOL_MAX_LAYERS * n_total_expert;
@@ -583,7 +668,13 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
             continue;
         }
         uint32_t want;
-        if (g_expert_pool_bytes != 0) {
+        if (g_expert_pool_bytes_opt_set[t]) {
+            /* --expert-pool-size names this tier: reserve exactly that much
+             * VRAM. The allocation halves the request until it fits, so an
+             * over-asking value degrades to the real free VRAM instead of
+             * failing the run. */
+            want = (uint32_t)(g_expert_pool_bytes_opt[t] / per_expert);
+        } else if (g_expert_pool_bytes != 0) {
             want = (uint32_t)((g_expert_pool_bytes / (uint64_t)n_usable) /
                               per_expert);
         } else if (g_expert_pool_cap > 0) {
@@ -644,8 +735,11 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
     p->slot_tier = (int8_t *)malloc((size_t)total_cap * sizeof(int8_t));
     p->slot_token = (uint64_t *)malloc((size_t)total_cap * sizeof(uint64_t));
     p->slot_pass = (uint64_t *)malloc((size_t)total_cap * sizeof(uint64_t));
+    p->slot_uses = (uint32_t *)calloc(total_cap, sizeof(uint32_t));
+    p->miss_pass = (uint64_t *)calloc(key_count, sizeof(uint64_t));
     if (!p->expert_to_slot || !p->slot_layer || !p->slot_expert ||
-        !p->slot_tier || !p->slot_token || !p->slot_pass) {
+        !p->slot_tier || !p->slot_token || !p->slot_pass ||
+        !p->slot_uses || !p->miss_pass) {
         cuda_expert_pool_release();
         return 0;
     }
@@ -669,6 +763,7 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
     p->down_expert_bytes = down_bytes;
     p->slots_cap = total_cap;
     p->slots_used = 0;
+    for (int t = 0; t < DS4_MAX_GPUS; t++) p->tier_used[t] = 0;
     p->n_tiers = n_tiers;
     p->pass = 0;
     p->valid = 1;
@@ -678,23 +773,100 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
                 "ds4: CUDA expert pool: %u slots across %d GPUs (tiers",
                 total_cap, n_tiers);
         for (int t = 0; t < n_tiers; t++) {
-            fprintf(stderr, " %d:%u", p->device[t], cap_per_tier[t]);
+            /* A manual --expert-pool-size tier is rounded down to whole slots;
+             * print requested next to effective so the rounding is visible. */
+            if (g_expert_pool_bytes_opt_set[t]) {
+                fprintf(stderr, " %d:%u/%u", p->device[t], cap_per_tier[t],
+                        (unsigned)(g_expert_pool_bytes_opt[t] / per_expert));
+            } else {
+                fprintf(stderr, " %d:%u", p->device[t], cap_per_tier[t]);
+            }
         }
-        fprintf(stderr, ", %.2f GiB VRAM, %s)\n",
+        fprintf(stderr, ", %.2f GiB VRAM, %s, admit x%u)",
                 (double)((uint64_t)total_cap * per_expert) / 1073741824.0,
-                p->policy ? "least-stale" : "lru");
+                p->policy ? "least-stale" : "lru", p->admit_streak);
+        uint64_t req = 0, got = (uint64_t)total_cap * per_expert;
+        for (int t = 0; t < n_tiers; t++) {
+            if (g_expert_pool_bytes_opt_set[t]) req += g_expert_pool_bytes_opt[t];
+        }
+        /* An explicit budget that does not fit is clamped to the free VRAM:
+         * print both so a small pool is never mistaken for a wrong request. */
+        if (req > got) {
+            fprintf(stderr, ", requested %.2f GiB clamped to %.2f GiB",
+                    (double)req / 1073741824.0, (double)got / 1073741824.0);
+        }
+        fprintf(stderr, "\n");
     } else {
         fprintf(stderr,
-                "ds4: CUDA expert pool: %u slots (%.2f GiB VRAM, %s, "
+                "ds4: CUDA expert pool: %u slots (%.2f GiB VRAM, %s, admit x%u, "
                 "%s size class)\n",
                 total_cap,
                 (double)((uint64_t)total_cap * per_expert) / 1073741824.0,
-                p->policy ? "least-stale" : "lru",
-                g_expert_pool_bytes != 0 ? "byte budget" :
-                (g_expert_pool_cap >= 0 ? "explicit" : "auto from free VRAM"));
+                p->policy ? "least-stale" : "lru", p->admit_streak,
+                (g_expert_pool_bytes_opt_set[n_tiers > 0 ? n_tiers - 1 : 0]
+                     ? "expert-pool-size" :
+                 g_expert_pool_bytes != 0 ? "byte budget" :
+                 (g_expert_pool_cap >= 0 ? "explicit" : "auto from free VRAM")));
     }
     (void)cudaSetDevice(0);
     return 1;
+}
+
+/* Publish a pool snapshot for the profiler. Called at a coarse cadence (once
+ * per 16 decode tokens), on release and whenever the pool logs, so a report
+ * written before the backend shuts down still has the cascade numbers. */
+static void cuda_expert_pool_publish_stats(void) {
+    const cuda_expert_pool *p = &g_expert_pool;
+    ds4_profiler_pool_stats st;
+    memset(&st, 0, sizeof(st));
+    if (p->valid) {
+        st.valid = 1;
+        st.n_tiers = p->n_tiers;
+        st.slots_cap = p->slots_cap;
+        st.slots_used = p->slots_used;
+        st.slots_free = p->slots_cap > p->slots_used
+            ? p->slots_cap - p->slots_used : 0;
+        st.admit_streak = p->admit_streak;
+        st.idle_tokens = p->idle_tokens;
+        st.admissions = p->stat_admissions;
+        st.evictions = p->stat_evictions;
+        st.idle_demotions = p->stat_idle_evictions;
+        st.deferred_first_sightings = p->stat_streak_blocked;
+        st.hit_lookups = p->stat_lookups;
+        st.hit_hits = p->stat_hits;
+        for (int t = 0; t < p->n_tiers && t < DS4_PROFILER_POOL_MAX_TIERS; t++) {
+            st.tier_device[t] = p->device[t];
+            st.tier_slots[t] = p->slot_cap[t];
+            st.tier_bytes[t] = p->gate_capacity[t] + p->up_capacity[t] +
+                               p->down_capacity[t];
+            st.bytes += st.tier_bytes[t];
+        }
+    }
+    ds4_profiler_set_expert_pool(&st);
+}
+
+/* One line per cascade batch: what the pool admitted and dropped since the last
+ * line, so pool traffic is readable without per-expert logging. */
+static void cuda_expert_pool_log_batch(void) {
+    const cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid) return;
+    static uint64_t last_admit, last_evict, last_idle, last_defer, last_tokens;
+    const uint64_t tokens = g_expert_pool_tokens;
+    fprintf(stderr,
+            "ds4: CUDA expert pool batch: tokens %llu-%llu, +%llu admissions, "
+            "+%llu evictions, +%llu idle demotions, +%llu deferred, "
+            "%u/%u slots busy\n",
+            (unsigned long long)last_tokens, (unsigned long long)tokens,
+            (unsigned long long)(p->stat_admissions - last_admit),
+            (unsigned long long)(p->stat_evictions - last_evict),
+            (unsigned long long)(p->stat_idle_evictions - last_idle),
+            (unsigned long long)(p->stat_streak_blocked - last_defer),
+            p->slots_used, p->slots_cap);
+    last_admit = p->stat_admissions;
+    last_evict = p->stat_evictions;
+    last_idle = p->stat_idle_evictions;
+    last_defer = p->stat_streak_blocked;
+    last_tokens = tokens;
 }
 
 static int32_t cuda_expert_pool_lookup(uint32_t layer, uint32_t expert) {
@@ -708,30 +880,47 @@ static void cuda_expert_pool_touch(int32_t slot) {
     if (!p->valid || slot < 0 || (uint32_t)slot >= p->slots_used) return;
     p->slot_token[slot] = p->pass;
     p->slot_pass[slot] = p->pass;
+    if (p->slot_uses[slot] != UINT32_MAX) p->slot_uses[slot]++;
 }
 
 /* Least-Stale victim: protect experts already used this pass, evict stale
  * experts from earlier passes first, oldest use first; prefer stale experts
  * in layers already walked this pass over stale experts still ahead, which
  * are about to be demanded again. LRU reduces to pure oldest-use. */
-static int32_t cuda_expert_pool_pick_victim(uint32_t cur_layer) {
+static int32_t cuda_expert_pool_pick_victim(uint32_t cur_layer, int tier) {
     cuda_expert_pool *p = &g_expert_pool;
+    if (tier < 0 || tier >= p->n_tiers) return -1;
     int32_t best = -1;
     int best_score = -1;
     uint64_t best_token = 0;
-    for (uint32_t s = 0; s < p->slots_used; s++) {
+    uint32_t best_uses = 0;
+    /* Victim search stays inside the tier: the cascade places an expert on the
+     * best tier that can host it, so giving up a slot on a faster tier to make
+     * room on a slower one would defeat the ordering. */
+    const uint32_t first = p->slot_base[tier];
+    const uint32_t last = first + p->tier_used[tier];
+    for (uint32_t s = first; s < last; s++) {
         int score = 0;
         if (p->policy == 1) {
             const int stale = p->slot_pass[s] < p->pass;
             const int walked = p->slot_layer[s] < (int32_t)cur_layer;
             score = stale ? (walked ? 3 : 2) : (walked ? 1 : 0);
         }
+        if (p->idle_tokens != 0 &&
+            p->slot_token[s] + p->idle_tokens < p->pass) {
+            /* Idle for longer than the policy window: demote ahead of every
+             * expert that is still being asked for. */
+            score += 8;
+        }
+        const uint32_t uses = p->slot_uses[s];
         if (score > best_score ||
             (score == best_score &&
-             (best < 0 || p->slot_token[s] < best_token))) {
+             (best < 0 || uses < best_uses ||
+              (uses == best_uses && p->slot_token[s] < best_token)))) {
             best = (int32_t)s;
             best_score = score;
             best_token = p->slot_token[s];
+            best_uses = uses;
         }
     }
     return best;
@@ -744,26 +933,60 @@ static int32_t cuda_expert_pool_admit(uint32_t layer, uint32_t expert,
     cuda_expert_pool *p = &g_expert_pool;
     if (!p->valid || layer >= p->n_layer || expert >= p->n_total_expert) return -1;
     const size_t key = (size_t)layer * p->n_total_expert + expert;
-    if (p->expert_to_slot[key] >= 0) return p->expert_to_slot[key];
-    int32_t slot;
-    if (p->slots_used < p->slots_cap) {
-        slot = (int32_t)p->slots_used++;
-    } else if (fill_only) {
+    if (p->expert_to_slot[key] >= 0) {
+        if (p->slot_uses[p->expert_to_slot[key]] != UINT32_MAX) {
+            p->slot_uses[p->expert_to_slot[key]]++;
+        }
+        return p->expert_to_slot[key];
+    }
+    /* Cascade admission: a first sighting is only noted, not promoted. The
+     * expert joins the best pool with room once the router asks for it on
+     * consecutive tokens, which is the reuse the measured 39%/3-token
+     * observation is made of. Hotlist seeds (fill_only) bypass the gate. */
+    if (!fill_only && p->admit_streak > 1u) {
+        const uint64_t last = p->miss_pass[key];
+        p->miss_pass[key] = p->pass;
+        if (last == 0 || last + 1u != p->pass) {
+            p->stat_streak_blocked++;
+            return -1;
+        }
+    }
+    /* Cascade placement: the expert joins the best tier that still has a free
+     * slot; when every tier is full, it takes the victim of the best tier that
+     * has one at all, so a promotion never lands on a slower tier while a faster
+     * one has room. An eviction simply falls back to the pinned host arena (the
+     * RAM tier), which is the demotion step of the cascade. */
+    int32_t slot = -1;
+    for (int t = 0; t < p->n_tiers && slot < 0; t++) {
+        if (p->tier_used[t] >= p->slot_cap[t]) continue;
+        slot = (int32_t)(p->slot_base[t] + p->tier_used[t]++);
+        p->slots_used++;
+    }
+    if (slot < 0 && fill_only) {
         return -1;
-    } else {
-        slot = cuda_expert_pool_pick_victim(cur_layer);
+    } else if (slot < 0) {
+        for (int t = 0; t < p->n_tiers && slot < 0; t++) {
+            slot = cuda_expert_pool_pick_victim(cur_layer, t);
+        }
         if (slot < 0) return -1;
         const size_t old_key =
             (size_t)p->slot_layer[slot] * p->n_total_expert + p->slot_expert[slot];
         if (old_key < (size_t)p->n_layer * p->n_total_expert) {
             p->expert_to_slot[old_key] = -1;
+            if (p->idle_tokens != 0 &&
+                p->slot_token[slot] + p->idle_tokens < p->pass) {
+                p->stat_idle_evictions++;
+            }
         }
+        p->stat_evictions++;
     }
     p->slot_layer[slot] = (int32_t)layer;
     p->slot_expert[slot] = (int32_t)expert;
     p->slot_token[slot] = p->pass;
     p->slot_pass[slot] = p->pass;
+    p->slot_uses[slot] = 0;
     p->expert_to_slot[key] = slot;
+    p->stat_admissions++;
     return slot;
 }
 
@@ -3367,6 +3590,42 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
     return cuda_pread_full(read_fd, stage, bytes, offset);
 }
 
+/* The model may be installed into device slabs before the engine publishes the
+ * model fd (the cache-tier expert bank install runs earlier in startup than
+ * ds4_gpu_set_model_fd). Derive the O_DIRECT handle from the fd the mmap was
+ * opened with so those installs read through a pinned stage instead of the
+ * mapping: page-cache copies of routed experts are RAM the arena budget cannot
+ * see and madvise/fadvise cannot reclaim while the mapping is alive. */
+static void cuda_model_direct_fd_ensure(void) {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (g_model_fd <= 0) return;
+    if (getenv("DS4_CUDA_NO_DIRECT_IO") != NULL) return;
+    /* File size/alignment gate the O_DIRECT branch even when the handle
+     * already exists: without them cuda_model_stage_read silently falls back
+     * to page-cache reads. */
+    if (g_model_file_size == 0 || g_model_direct_align <= 1) {
+        struct stat st;
+        if (fstat(g_model_fd, &st) == 0 && st.st_size > 0) {
+            if (g_model_file_size == 0) g_model_file_size = (uint64_t)st.st_size;
+            if (g_model_direct_align <= 1 && st.st_blksize > 1)
+                g_model_direct_align = (uint64_t)st.st_blksize;
+        }
+    }
+    if (g_model_direct_align < 512) g_model_direct_align = 512;
+    if (g_model_direct_fd >= 0) return;
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", g_model_fd);
+    const int fd = open(proc_path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        g_model_direct_fd = fd;
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            fprintf(stderr, "ds4: CUDA model direct I/O enabled late (align=%llu)\n",
+                    (unsigned long long)g_model_direct_align);
+        }
+    }
+#endif
+}
+
 static void cuda_stream_selected_stage_release(void) {
     for (size_t i = 0; i < 8; i++) {
         if (g_stream_selected_stage_event[i]) {
@@ -5511,18 +5770,67 @@ extern "C" int ds4_gpu_device_cache_tensors(int device_id,
     c.bytes = new_bytes;
     c.present = 1;
 
-    /* Copy ranges and append entries. */
-    const char *host_base = (const char *)g_model_host_base;
+    /* Copy ranges and append entries.
+     *
+     * Installed ranges are usually routed-expert banks. Reading them through
+     * the mapping would leave a full copy of every installed expert in the
+     * kernel page cache: RAM that is neither in the pinned arena nor in VRAM,
+     * that the arena budget cannot account for, and that madvise/fadvise
+     * cannot drop while the mapping stays alive. Experts are served from the
+     * pinned arena or read O_DIRECT from SSD, so stage the copies through a
+     * reusable pinned buffer and never touch the mapping. */
+    cuda_model_direct_fd_ensure();
+    const uint64_t chunk_bytes = 8u * 1024u * 1024u;
+    const uint64_t align = g_model_direct_align > 1 ? (uint64_t)g_model_direct_align : 4096u;
+    char *stage = NULL;
+    void *stage_base = NULL;
+    uint64_t stage_bytes = 0;
+    if (cudaMallocHost(&stage_base, (size_t)(chunk_bytes + align)) == cudaSuccess) {
+        const uintptr_t mis = (uintptr_t)stage_base & (uintptr_t)(align - 1u);
+        stage = (char *)stage_base + (mis ? align - mis : 0);
+        stage_bytes = chunk_bytes + align;
+    } else {
+        stage_base = NULL;
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            fprintf(stderr, "ds4: install staging alloc failed: %s\n",
+                    cudaGetErrorString(cudaGetLastError()));
+        }
+    }
     size_t write_off = c.bytes - want_bytes;
     for (int i = 0; i < n_ranges; i++) {
         if (ranges[i].target_device != device_id) continue;
         char *dev_ptr = (char *)c.base + write_off;
-        cudaError_t e = cudaMemcpy(dev_ptr,
-                                   host_base + ranges[i].source_offset,
-                                   (size_t)ranges[i].bytes,
-                                   cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) {
-            cuda_ok(e, "device cache range h2d");
+        uint64_t done = 0;
+        int failed = 0;
+        while (done < ranges[i].bytes) {
+            const uint64_t want = ranges[i].bytes - done;
+            const uint64_t n = want < chunk_bytes ? want : chunk_bytes;
+            const char *payload = NULL;
+            const uint64_t off = ranges[i].source_offset + done;
+            if (stage && stage_bytes != 0 &&
+                cuda_model_stage_read(stage, stage_bytes, off, n, &payload, 0, 0) &&
+                payload != NULL) {
+                /* pinned staging buffer: no page cache is populated */
+                if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+                    fprintf(stderr, "ds4: install h2d staged\n");
+                }
+            } else {
+                if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+                    fprintf(stderr, "ds4: install h2d via mapping off=%llu n=%llu\n",
+                            (unsigned long long)off, (unsigned long long)n);
+                }
+                payload = (const char *)g_model_host_base + off;
+            }
+            if (cudaMemcpy(dev_ptr + done, payload, (size_t)n,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                cuda_ok(cudaGetLastError(), "device cache range h2d");
+                failed = 1;
+                break;
+            }
+            done += n;
+        }
+        if (failed) {
+            if (stage_base) (void)cudaFreeHost(stage_base);
             if (prev_device >= 0) (void)cudaSetDevice(prev_device);
             return 7;
         }
@@ -5534,6 +5842,7 @@ extern "C" int ds4_gpu_device_cache_tensors(int device_id,
         g_cache_ranges.push_back(ent);
         write_off += ranges[i].bytes;
     }
+    if (stage_base) (void)cudaFreeHost(stage_base);
 
     /* Keep sorted by source_offset for binary-search lookup. */
     std::sort(g_cache_ranges.begin(), g_cache_ranges.end(),
@@ -5607,6 +5916,13 @@ extern "C" int ds4_gpu_device_cache_support_tensors(int device_id,
             (void)cudaFree(base);
             if (prev_device >= 0) (void)cudaSetDevice(prev_device);
             return 7;
+        }
+        if (from_main_map) {
+            /* Same policy as the main selective cache: installed bytes are in
+             * VRAM, so their source pages must not stay pinned in page cache. */
+            cuda_model_discard_source_pages(src_base, src_size,
+                                            ranges[i].source_offset,
+                                            ranges[i].bytes);
         }
         cache_range_entry ent;
         ent.source_offset = ranges[i].source_offset + key_bias;
@@ -11009,6 +11325,681 @@ __global__ static void attention_decode_splitkv_combine_kernel(
         }
         oh[d] = A / L;
     }
+}
+
+/* ---- small multi-query-row attention (Ampere and later) -------------------
+ *
+ * The generic prefill attention path materialises Q*K^T and P*V with cuBLAS
+ * and runs a separate softmax kernel. For 2-8 rows those GEMMs are skinny and
+ * the score/out scratch traffic plus four launches per layer dominate. The
+ * decode batch path has the same problem: its per-(token, head) kernel reads
+ * the whole KV set once per query row and per 8-head group.
+ *
+ * attention_small_online_kernel keeps ROWS query rows in one block and one
+ * warp per head, so one KV row loaded into shared memory is consumed by
+ * ROWS * HEADS queries. The score list is the union of the tile's raw window
+ * rows (contiguous positions linearised out of the raw ring) and compressed
+ * rows [0, max(visible_r)). Per-row masks preserve the 128-token sliding
+ * window, causality, and the optional additive compressed-row mask. Softmax
+ * is online, and split-KV partials use the same layout and combine kernel as
+ * the single-token decode path, including its sink handling.
+ *
+ * The kernel never stores a score array, so it is not limited by
+ * DS4_CUDA_ATTENTION_SCORE_CAP; S is sized on the host to fill the SMs and
+ * capped so partial traffic stays small.
+ */
+enum {
+    DS4_CUDA_SMALL_ATTN_ROWS = 2u,
+    DS4_CUDA_SMALL_ATTN_HEADS = 16u,
+    DS4_CUDA_SMALL_ATTN_SPLIT_MAX = 16u,
+    DS4_CUDA_SMALL_ATTN_PARTIAL_BUDGET = 8u << 20
+};
+
+static uint32_t cuda_small_attn_max_tokens(void) {
+    return cuda_parse_u32_env_clamped("DS4_CUDA_SMALL_ROW_ATTN_MAX", 8u,
+                                      2u, 32u, NULL);
+}
+
+static int cuda_small_attn_target_blocks(int logical_tier) {
+    static int cached[DS4_MAX_GPUS];
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 96;
+    if (cached[logical_tier] > 0) return cached[logical_tier];
+    int sms = 0;
+    const int dev = g_gpu[logical_tier].device_id;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) !=
+            cudaSuccess || sms <= 0) {
+        (void)cudaGetLastError();
+        sms = 0;
+    }
+    cached[logical_tier] = sms > 0 ? sms * 2 : 96;
+    return cached[logical_tier];
+}
+
+static int cuda_small_attn_arch_ok(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                               device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cached = 0;
+        return cached;
+    }
+    cached = major >= 8 ? 1 : 0;
+    return cached;
+}
+
+template <uint32_t ROWS, uint32_t HEADS>
+__global__ static void __launch_bounds__(HEADS * 32u, 1)
+attention_small_online_kernel(
+        float             *heads,
+        const float       *sinks,
+        const float       *q,
+        const float       *raw_kv,
+        const float       *comp_kv,
+        const float       *comp_mask,
+        uint32_t           use_comp_mask,
+        uint32_t           n_tokens,
+        uint32_t           pos0,
+        uint32_t           n_raw,
+        uint32_t           raw_cap,
+        uint32_t           raw_start,
+        uint32_t           n_comp,
+        uint32_t           window,
+        uint32_t           ratio,
+        uint32_t           n_head,
+        uint32_t           head_dim,
+        uint32_t           S,
+        float             *partials) {
+    constexpr uint32_t STAGE = (HEADS * 32u) / 128u;
+    const uint32_t tile = blockIdx.x;
+    const uint32_t hg = blockIdx.y;
+    const uint32_t split = blockIdx.z;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t base_t = tile * ROWS;
+    const uint32_t head = hg * HEADS + warp;
+    if (head >= n_head || base_t >= n_tokens || head_dim != 512u ||
+        split >= S) {
+        return;
+    }
+
+    __shared__ float4 kv_stage[STAGE][128];
+    __shared__ uint32_t s_lo[ROWS], s_hi[ROWS], s_vis[ROWS];
+    __shared__ uint32_t s_raw_lo, s_raw_cnt, s_vis_max;
+
+    const uint32_t first_raw_pos = pos0 + n_tokens - n_raw;
+    const uint32_t raw_last_pos = first_raw_pos + n_raw - 1u;
+    const float scale = rsqrtf((float)head_dim);
+
+    /* Per-row logical score ranges, and the union the block sweeps. */
+    if (threadIdx.x == 0u) {
+        uint32_t lo_u = 0xffffffffu, hi_u = 0u, vis_max = 0u;
+#pragma unroll
+        for (uint32_t r = 0; r < ROWS; r++) {
+            const uint32_t t = base_t + r;
+            uint32_t lo = 1u, hi = 0u, vis = 0u;
+            if (t < n_tokens) {
+                const uint32_t qpos = pos0 + t;
+                if (qpos >= first_raw_pos) {
+                    lo = first_raw_pos;
+                    if (window != 0u && qpos + 1u > window) {
+                        const uint32_t wlo = qpos + 1u - window;
+                        if (wlo > lo) lo = wlo;
+                    }
+                    hi = qpos < raw_last_pos ? qpos : raw_last_pos;
+                    if (hi < lo) {
+                        lo = 1u;
+                        hi = 0u;
+                    }
+                }
+                /* ratio == 0 means the compressed cache carries no positional
+                 * ratio (its own single-token path): every compressed row is
+                 * visible, matching attention_decode_mixed_kernel, which
+                 * resolves the same way instead of dividing by zero. */
+                vis = ratio != 0u ? (qpos + 1u) / ratio : n_comp;
+                if (vis > n_comp) vis = n_comp;
+                if (hi >= lo) {
+                    if (lo < lo_u) lo_u = lo;
+                    if (hi > hi_u) hi_u = hi;
+                }
+                if (vis > vis_max) vis_max = vis;
+            }
+            s_lo[r] = lo;
+            s_hi[r] = hi;
+            s_vis[r] = vis;
+        }
+        s_raw_lo = lo_u;
+        s_raw_cnt = hi_u >= lo_u ? hi_u - lo_u + 1u : 0u;
+        s_vis_max = vis_max;
+    }
+    __syncthreads();
+
+    const uint32_t n_union = s_raw_cnt + s_vis_max;
+    /* Deterministic even split of [0, n_union) across the S blocks. */
+    const uint32_t qbase = n_union / S;
+    const uint32_t rem = n_union % S;
+    const uint32_t g0 = split * qbase + (split < rem ? split : rem);
+    const uint32_t g1 = g0 + qbase + (split < rem ? 1u : 0u);
+
+    float4 qv[ROWS][4];
+    bool row_valid[ROWS];
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; r++) {
+        row_valid[r] = base_t + r < n_tokens;
+        if (row_valid[r]) {
+            const float4 *qrow = (const float4 *)(q +
+                ((uint64_t)(base_t + r) * n_head + head) * head_dim);
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; k++) qv[r][k] = qrow[lane + k * 32u];
+        }
+    }
+
+    float m[ROWS], l[ROWS];
+    float4 acc[ROWS][4];
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; r++) {
+        m[r] = -INFINITY;
+        l[r] = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < 4u; k++) acc[r][k] = make_float4(0, 0, 0, 0);
+    }
+
+    /* One thread loads one float4 per stage row; the stage never exceeds
+     * STAGE rows, and blockDim == STAGE * 128 by construction. */
+    const uint32_t load_s = threadIdx.x >> 7u;
+    const uint32_t load_f4 = threadIdx.x & 127u;
+    for (uint32_t gs = g0; gs < g1; gs += STAGE) {
+        const uint32_t st = g1 - gs < STAGE ? g1 - gs : STAGE;
+        if (load_s < st) {
+            const uint32_t g = gs + load_s;
+            const float *src;
+            if (g < s_raw_cnt) {
+                const uint32_t pos = s_raw_lo + g;
+                const uint32_t row =
+                    (raw_start + (pos - first_raw_pos)) % raw_cap;
+                src = raw_kv + (uint64_t)row * head_dim;
+            } else {
+                src = comp_kv + (uint64_t)(g - s_raw_cnt) * head_dim;
+            }
+            kv_stage[load_s][load_f4] = ((const float4 *)src)[load_f4];
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t s = 0; s < STAGE; s++) {
+            if (s >= st) break;
+            const uint32_t g = gs + s;
+            const bool is_raw = g < s_raw_cnt;
+            const uint32_t pos = is_raw ? s_raw_lo + g : 0u;
+            const uint32_t c = is_raw ? 0u : g - s_raw_cnt;
+            float4 kv[4];
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; k++) {
+                kv[k] = kv_stage[s][lane + k * 32u];
+            }
+#pragma unroll
+            for (uint32_t r = 0; r < ROWS; r++) {
+                if (!row_valid[r]) continue;
+                if (is_raw ? (pos < s_lo[r] || pos > s_hi[r])
+                           : (c >= s_vis[r])) {
+                    continue;
+                }
+                float add = 0.0f;
+                if (!is_raw && use_comp_mask) {
+                    add = comp_mask[((uint64_t)(base_t + r) * n_comp) + c];
+                    if (!(add > -1.0e20f)) continue;
+                }
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t k = 0; k < 4u; k++) {
+                    dot += qv[r][k].x * kv[k].x;
+                    dot += qv[r][k].y * kv[k].y;
+                    dot += qv[r][k].z * kv[k].z;
+                    dot += qv[r][k].w * kv[k].w;
+                }
+                /* The lane owns 16 of 512 dims, so the scalar score needs a
+                 * warp reduction; it also makes the softmax branch uniform. */
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                }
+                const float sv = dot * scale + add;
+                if (sv > m[r]) {
+                    const float rescale =
+                        m[r] == -INFINITY ? 0.0f : expf(m[r] - sv);
+                    l[r] = l[r] * rescale + 1.0f;
+#pragma unroll
+                    for (uint32_t k = 0; k < 4u; k++) {
+                        acc[r][k].x = acc[r][k].x * rescale + kv[k].x;
+                        acc[r][k].y = acc[r][k].y * rescale + kv[k].y;
+                        acc[r][k].z = acc[r][k].z * rescale + kv[k].z;
+                        acc[r][k].w = acc[r][k].w * rescale + kv[k].w;
+                    }
+                    m[r] = sv;
+                } else {
+                    const float e = expf(sv - m[r]);
+                    l[r] += e;
+#pragma unroll
+                    for (uint32_t k = 0; k < 4u; k++) {
+                        acc[r][k].x += e * kv[k].x;
+                        acc[r][k].y += e * kv[k].y;
+                        acc[r][k].z += e * kv[k].z;
+                        acc[r][k].w += e * kv[k].w;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; r++) {
+        if (!row_valid[r]) continue;
+        const uint32_t t = base_t + r;
+        if (S == 1u) {
+            /* Fold the sink exactly as the combine kernel would, then write
+             * the final head output. */
+            const float sink = sinks[head];
+            const float M = fmaxf(m[r], sink);
+            const float rescale = expf(m[r] - M);
+            const float L = l[r] * rescale + expf(sink - M);
+            float4 *oh = (float4 *)(heads +
+                ((uint64_t)t * n_head + head) * head_dim);
+            /* The accumulator is kept against m[r], the running max. When the
+             * sink is the larger term the fold raises the max to the sink, so
+             * the accumulator has to be rescaled before it is normalized —
+             * exactly what the combine kernel does for the split case. */
+            const float g = L == 0.0f ? 0.0f : rescale / L;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; k++) {
+                oh[lane + k * 32u] = make_float4(acc[r][k].x * g,
+                                                 acc[r][k].y * g,
+                                                 acc[r][k].z * g,
+                                                 acc[r][k].w * g);
+            }
+        } else {
+            /* Partial layout matches attention_decode_splitkv_combine_kernel:
+             * ((t*n_head + h)*S + j) * (head_dim + 2). */
+            float *po = partials +
+                (((uint64_t)t * n_head + head) * S + split) *
+                    (head_dim + 2u);
+            if (lane == 0u) {
+                po[0] = m[r];
+                po[1] = l[r];
+            }
+            /* po+2 is only 8-byte aligned because the stride is head_dim+2
+             * floats, so the accumulator is stored as float2 pairs. */
+            float2 *pacc = (float2 *)(po + 2u);
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; k++) {
+                const uint32_t i = lane + k * 32u;
+                pacc[2u * i] = make_float2(acc[r][k].x, acc[r][k].y);
+                pacc[2u * i + 1u] = make_float2(acc[r][k].z, acc[r][k].w);
+            }
+        }
+    }
+}
+
+static int attention_small_online_launch(
+        const char       *tag,
+        int              logical_tier,
+        float           *heads,
+        const float     *sinks,
+        const float     *q,
+        const float     *raw_kv,
+        const float     *comp_kv,
+        const float     *comp_mask,
+        uint32_t         use_comp_mask,
+        uint32_t         n_tokens,
+        uint32_t         pos0,
+        uint32_t         n_raw,
+        uint32_t         raw_cap,
+        uint32_t         raw_start,
+        uint32_t         n_comp,
+        uint32_t         window,
+        uint32_t         ratio,
+        uint32_t         n_head,
+        uint32_t         head_dim) {
+    constexpr uint32_t ROWS = DS4_CUDA_SMALL_ATTN_ROWS;
+    constexpr uint32_t HEADS = DS4_CUDA_SMALL_ATTN_HEADS;
+    if (getenv("DS4_CUDA_SMALL_ROW_ATTN_DEBUG") != NULL) {
+        fprintf(stderr,
+                "ds4: small-row try tier=%d rows=%u hd=%u heads=%u gq=%d cap=%d nw=%d arch=%d ncomp=%u comp=%d win=%u ratio=%u pos0=%u nraw=%u\n",
+                logical_tier, n_tokens, head_dim, n_head, (int)g_quality_mode,
+                (int)g_decode_graph_capturing, (int)g_cuda_no_window_attention,
+                cuda_small_attn_arch_ok(), n_comp, comp_kv != NULL, window,
+                ratio, pos0, n_raw);
+    }
+    if (n_tokens < 2u || n_tokens > cuda_small_attn_max_tokens() ||
+        head_dim != 512u || n_head < HEADS || (n_head % HEADS) != 0u) {
+        return 0;
+    }
+    /* Quality mode and graph capture keep the proven path: the reduction
+     * order differs from the two-pass reference, and partial scratch must not
+     * be allocated inside a capture. */
+    if (g_quality_mode || g_decode_graph_capturing ||
+        g_cuda_no_window_attention || !cuda_small_attn_arch_ok()) {
+        return 0;
+    }
+    if (n_comp != 0u && !comp_kv) {
+        return 0;
+    }
+
+    const uint32_t first_raw_pos = pos0 + n_tokens - n_raw;
+    const uint32_t raw_last_pos = first_raw_pos + n_raw - 1u;
+    uint32_t max_score = 0u;
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        const uint32_t qpos = pos0 + t;
+        uint32_t raw_count = 0u;
+        if (qpos >= first_raw_pos) {
+            uint32_t lo = first_raw_pos;
+            if (window != 0u && qpos + 1u > window) {
+                const uint32_t wlo = qpos + 1u - window;
+                if (wlo > lo) lo = wlo;
+            }
+            const uint32_t hi = qpos < raw_last_pos ? qpos : raw_last_pos;
+            if (hi >= lo) raw_count = hi - lo + 1u;
+        }
+        uint32_t visible = ratio != 0u ? (qpos + 1u) / ratio : 0u;
+        if (visible > n_comp) visible = n_comp;
+        const uint32_t count = raw_count + visible;
+        if (count > max_score) max_score = count;
+    }
+
+    const uint32_t row_tiles = (n_tokens + ROWS - 1u) / ROWS;
+    const uint32_t head_groups = n_head / HEADS;
+    const uint32_t base_blocks = row_tiles * head_groups;
+    const uint32_t target = (uint32_t)cuda_small_attn_target_blocks(logical_tier);
+    uint32_t S = (target + base_blocks - 1u) / base_blocks;
+    if (S < 1u) S = 1u;
+    if (S > DS4_CUDA_SMALL_ATTN_SPLIT_MAX) S = DS4_CUDA_SMALL_ATTN_SPLIT_MAX;
+    /* No combine launch for a tiny score list. */
+    if (max_score <= 256u) S = 1u;
+    const uint32_t max_by_chunk = max_score / 16u;
+    if (S > max_by_chunk) S = max_by_chunk < 1u ? 1u : max_by_chunk;
+    const uint64_t per_split =
+        (uint64_t)n_tokens * n_head * (head_dim + 2u) * sizeof(float);
+    if (per_split != 0u) {
+        const uint32_t cap = (uint32_t)(DS4_CUDA_SMALL_ATTN_PARTIAL_BUDGET /
+                                        per_split);
+        if (S > cap) S = cap < 1u ? 1u : cap;
+    }
+
+    if (getenv("DS4_CUDA_SMALL_ROW_ATTN_STATS") != NULL) {
+        fprintf(stderr,
+                "ds4: small-row attention %s tier=%d rows=%u pos0=%u score=%u splits=%u blocks=%u\n",
+                tag, logical_tier, n_tokens, pos0, max_score, S, base_blocks * S);
+    }
+    {
+        static int selftested = 0;
+        static int64_t calls = 0;
+        const int64_t this_call = calls++;
+        if (selftested < 16 && (this_call % 16) == 0 && pos0 >= 300u &&
+            getenv("DS4_CUDA_SMALL_ROW_ATTN_SELFTEST") != NULL) {
+            selftested++;
+            const uint64_t out_bytes =
+                (uint64_t)n_tokens * n_head * head_dim * sizeof(float);
+            /* cuda_tmp_alloc_on hands out the same slab twice, so the
+             * comparison would be a buffer against itself. */
+            float *ref = NULL, *got = NULL;
+            (void)cudaMalloc((void **)&ref, (size_t)out_bytes);
+            (void)cudaMalloc((void **)&got, (size_t)out_bytes);
+            float *href = (float *)malloc((size_t)out_bytes);
+            float *hgot = (float *)malloc((size_t)out_bytes);
+            if (ref && got && href && hgot) {
+                attention_decode_mixed_kernel<<<dim3(n_tokens, n_head), 256>>>(
+                    ref, sinks, q, raw_kv, n_comp ? comp_kv : raw_kv,
+                    comp_mask, use_comp_mask, n_tokens, pos0, n_raw, raw_cap,
+                    raw_start, n_comp, window, ratio, n_head, head_dim, 0);
+                attention_small_online_kernel<ROWS, HEADS>
+                    <<<dim3(row_tiles, head_groups, 1), dim3(HEADS * 32u)>>>(
+                        got, sinks, q, raw_kv, comp_kv, comp_mask,
+                        use_comp_mask, n_tokens, pos0, n_raw, raw_cap,
+                        raw_start, n_comp, window, ratio, n_head, head_dim, 1,
+                        NULL);
+                cudaError_t se = cudaDeviceSynchronize();
+                if (se == cudaSuccess &&
+                    cudaMemcpy(href, ref, (size_t)out_bytes,
+                               cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hgot, got, (size_t)out_bytes,
+                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    double worst = 0.0;
+                    uint64_t worst_i = 0;
+                    for (uint64_t i = 0; i < out_bytes / sizeof(float); i++) {
+                        const double d = fabs((double)href[i] - (double)hgot[i]);
+                        if (d > worst) { worst = d; worst_i = i; }
+                    }
+                    fprintf(stderr,
+                            "ds4: small-row selftest rows=%u pos0=%u nraw=%u comp=%u worst=%g at %llu ref=%g got=%g\n",
+                            n_tokens, pos0, n_raw, n_comp, worst,
+                            (unsigned long long)worst_i, href[worst_i],
+                            hgot[worst_i]);
+                    /* Exercise the split-KV combine too: the numeric check
+                     * above runs the S == 1 launch, and the partial layout
+                     * only exists for S > 1. */
+                    if (max_score > 256u) {
+                        const uint32_t S2 = 4u;
+                        float *part = NULL;
+                        const uint64_t part_bytes =
+                            (uint64_t)n_tokens * n_head *
+                            (head_dim + 2u) * S2 * sizeof(float);
+                        if (cudaMalloc((void **)&part,
+                                       (size_t)part_bytes) == cudaSuccess) {
+                            attention_small_online_kernel<ROWS, HEADS>
+                                <<<dim3(row_tiles, head_groups, S2),
+                                   dim3(HEADS * 32u)>>>(
+                                    got, sinks, q, raw_kv, comp_kv, comp_mask,
+                                    use_comp_mask, n_tokens, pos0, n_raw,
+                                    raw_cap, raw_start, n_comp, window, ratio,
+                                    n_head, head_dim, S2, part);
+                            attention_decode_splitkv_combine_kernel
+                                <<<dim3(n_tokens, n_head), 256>>>(
+                                    got, sinks, part, n_tokens, n_head,
+                                    head_dim, S2);
+                            cudaError_t s2e = cudaDeviceSynchronize();
+                            if (s2e == cudaSuccess &&
+                                cudaMemcpy(hgot, got, (size_t)out_bytes,
+                                           cudaMemcpyDeviceToHost) ==
+                                    cudaSuccess) {
+                                double w2 = 0.0;
+                                for (uint64_t i = 0;
+                                     i < out_bytes / sizeof(float); i++) {
+                                    const double d = fabs((double)href[i] -
+                                                          (double)hgot[i]);
+                                    if (d > w2) w2 = d;
+                                }
+                                fprintf(stderr,
+                                        "ds4: small-row selftest split rows=%u "
+                                        "pos0=%u score=%u S=%u worst=%g\n",
+                                        n_tokens, pos0, max_score, S2, w2);
+                            } else {
+                                fprintf(stderr,
+                                        "ds4: small-row selftest split gpu "
+                                        "failure %d\n", (int)s2e);
+                                (void)cudaGetLastError();
+                            }
+                            cudaFree(part);
+                        }
+                    }
+                    if (getenv("DS4_CUDA_SMALL_ROW_ATTN_DUMP") != NULL) {
+                        const uint64_t q_bytes = (uint64_t)n_tokens * n_head *
+                                                 head_dim * sizeof(float);
+                        const uint64_t kv_bytes = (uint64_t)raw_cap * head_dim *
+                                                  sizeof(float);
+                        const uint64_t ckv_bytes = (uint64_t)n_comp * head_dim *
+                                                   sizeof(float);
+                        char dump_path[128];
+                        snprintf(dump_path, sizeof(dump_path),
+                                 "/tmp/small_attn_dump_p%u_c%u.bin", pos0, n_comp);
+                        FILE *f = fopen(dump_path, "wb");
+                        if (f) {
+                            const uint64_t hdr[11] = {
+                                n_tokens, pos0, n_raw, raw_cap, raw_start,
+                                n_comp, window, ratio, n_head, head_dim,
+                                use_comp_mask };
+                            fwrite(hdr, sizeof(hdr), 1, f);
+                            fwrite(href, 1, (size_t)out_bytes, f);
+                            fwrite(hgot, 1, (size_t)out_bytes, f);
+                            float *qhost = (float *)malloc((size_t)q_bytes);
+                            float *kvhost = (float *)malloc((size_t)kv_bytes);
+                            float *ckvhost = ckv_bytes ? (float *)malloc((size_t)ckv_bytes) : NULL;
+                            float *sinkhost = (float *)malloc((size_t)n_head * sizeof(float));
+                            if (qhost && kvhost && sinkhost &&
+                                cudaMemcpy(qhost, q, (size_t)q_bytes,
+                                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                cudaMemcpy(kvhost, raw_kv, (size_t)kv_bytes,
+                                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                cudaMemcpy(sinkhost, sinks, (size_t)n_head * sizeof(float),
+                                           cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                fwrite(qhost, 1, (size_t)q_bytes, f);
+                                fwrite(kvhost, 1, (size_t)kv_bytes, f);
+                                fwrite(sinkhost, 1, (size_t)n_head * sizeof(float), f);
+                                if (ckvhost &&
+                                    cudaMemcpy(ckvhost, comp_kv, (size_t)ckv_bytes,
+                                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                    fwrite(ckvhost, 1, (size_t)ckv_bytes, f);
+                                }
+                            }
+                            free(qhost);
+                            free(kvhost);
+                            free(ckvhost);
+                            free(sinkhost);
+                            fclose(f);
+                            fprintf(stderr, "ds4: small-row selftest dumped %s\n", dump_path);
+                        }
+                    }
+                } else {
+                    fprintf(stderr, "ds4: small-row selftest gpu failure %d\n",
+                            (int)se);
+                    (void)cudaGetLastError();
+                }
+            }
+            free(href);
+            free(hgot);
+            cudaFree(ref);
+            cudaFree(got);
+        }
+    }
+    dim3 grid(row_tiles, head_groups, S);
+    const dim3 block(HEADS * 32u, 1, 1);
+    if (getenv("DS4_CUDA_SMALL_ROW_ATTN_AUDIT") != NULL) {
+        /* Compare every call this hook serves against the reference kernel it
+         * replaced. The selftest samples; this does not, so a test can assert
+         * that no production shape diverges. */
+        static uint32_t audit_calls = 0;
+        static double audit_worst = 0.0;
+        if (audit_calls < 65536u) {
+            const uint64_t out_bytes =
+                (uint64_t)n_tokens * n_head * head_dim * sizeof(float);
+            float *ref = NULL, *got = NULL;
+            float *href = (float *)malloc((size_t)out_bytes);
+            float *hgot = (float *)malloc((size_t)out_bytes);
+            if (href && hgot &&
+                cudaMalloc((void **)&ref, (size_t)out_bytes) == cudaSuccess &&
+                cudaMalloc((void **)&got, (size_t)out_bytes) == cudaSuccess) {
+                attention_small_online_kernel<ROWS, HEADS><<<grid, block>>>(
+                    got, sinks, q, raw_kv, comp_kv, comp_mask, use_comp_mask,
+                    n_tokens, pos0, n_raw, raw_cap, raw_start, n_comp, window,
+                    ratio, n_head, head_dim, 1u, NULL);
+                attention_decode_mixed_kernel<<<dim3(n_tokens, n_head), 256>>>(
+                    ref, sinks, q, raw_kv, n_comp ? comp_kv : raw_kv,
+                    comp_mask, use_comp_mask, n_tokens, pos0, n_raw, raw_cap,
+                    raw_start, n_comp, window, ratio, n_head, head_dim, 0);
+                if (cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(href, ref, (size_t)out_bytes,
+                               cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hgot, got, (size_t)out_bytes,
+                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    double worst = 0.0;
+                    for (uint64_t i = 0; i < out_bytes / sizeof(float); i++) {
+                        const double d = fabs((double)href[i] -
+                                              (double)hgot[i]);
+                        if (d > worst) worst = d;
+                    }
+                    if (worst > audit_worst) audit_worst = worst;
+                    audit_calls++;
+                    if (worst > 1.0e-4) {
+                        fprintf(stderr,
+                                "ds4: small-row AUDIT mismatch tag=%s rows=%u "
+                                "pos0=%u nraw=%u cap=%u start=%u ncomp=%u "
+                                "mask=%u win=%u ratio=%u worst=%g\n",
+                                tag, n_tokens, pos0, n_raw, raw_cap, raw_start,
+                                n_comp, use_comp_mask, window, ratio, worst);
+                    } else if ((audit_calls % 1024u) == 0u) {
+                        fprintf(stderr,
+                                "ds4: small-row AUDIT calls=%u worst=%g\n",
+                                audit_calls, audit_worst);
+                    }
+                }
+                cudaFree(ref);
+                cudaFree(got);
+            }
+            free(href);
+            free(hgot);
+        }
+    }
+    if (S == 1u) {
+        attention_small_online_kernel<ROWS, HEADS><<<grid, block>>>(
+            heads, sinks, q, raw_kv, comp_kv, comp_mask, use_comp_mask,
+            n_tokens, pos0, n_raw, raw_cap, raw_start, n_comp, window, ratio,
+            n_head, head_dim, S, NULL);
+        return cuda_ok(cudaGetLastError(),
+                       "attention small online launch") ? 1 : 0;
+    }
+
+    float *partials = (float *)cuda_tmp_alloc_on(
+        logical_tier, per_split * S, "attention small-row partials");
+    if (!partials) return 0;
+    attention_small_online_kernel<ROWS, HEADS><<<grid, block>>>(
+        heads, sinks, q, raw_kv, comp_kv, comp_mask, use_comp_mask,
+        n_tokens, pos0, n_raw, raw_cap, raw_start, n_comp, window, ratio,
+        n_head, head_dim, S, partials);
+    if (!cuda_ok(cudaGetLastError(), "attention small online partial launch")) {
+        return 0;
+    }
+    dim3 combine_grid(n_tokens, n_head, 1);
+    attention_decode_splitkv_combine_kernel<<<combine_grid, 256>>>(
+        heads, sinks, partials, n_tokens, n_head, head_dim, S);
+    return cuda_ok(cudaGetLastError(), "attention small online combine launch") ? 1 : 0;
+}
+
+static bool attention_small_online_try(
+        const char       *tag,
+        int              logical_tier,
+        ds4_gpu_tensor  *heads,
+        const float     *sinks,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_kv,
+        const ds4_gpu_tensor *comp_kv,
+        const ds4_gpu_tensor *comp_mask,
+        uint32_t         use_comp_mask,
+        uint32_t         n_tokens,
+        uint32_t         pos0,
+        uint32_t         n_raw,
+        uint32_t         raw_cap,
+        uint32_t         raw_start,
+        uint32_t         n_comp,
+        uint32_t         window,
+        uint32_t         ratio,
+        uint32_t         n_head,
+        uint32_t         head_dim) {
+    if (getenv("DS4_CUDA_NO_SMALL_ROW_ATTN") != NULL) return false;
+    if (getenv("DS4_CUDA_SMALL_ROW_ATTN_DEBUG") != NULL && n_comp != 0u &&
+        comp_kv && !comp_kv->ptr) {
+        static int64_t nulls = 0;
+        if (nulls++ < 3) {
+            fprintf(stderr, "ds4: small-row comp ptr null tensor=%p ncomp=%u\n",
+                    (const void *)comp_kv, n_comp);
+        }
+    }
+    return attention_small_online_launch(
+               tag, logical_tier, (float *)heads->ptr, sinks, (const float *)q->ptr,
+               (const float *)raw_kv->ptr,
+               n_comp ? (const float *)comp_kv->ptr : NULL,
+               use_comp_mask ? (const float *)comp_mask->ptr : NULL,
+               use_comp_mask, n_tokens, pos0, n_raw, raw_cap, raw_start,
+               n_comp, window, ratio, n_head, head_dim) != 0;
 }
 
 __device__ __forceinline__ void attention_compact_topk_stable(
@@ -19264,6 +20255,13 @@ extern "C" int ds4_gpu_attention_prefill_raw_heads_tensor(ds4_gpu_tensor *heads,
     const float *sinks = (const float *)cuda_resolve_weight_ptr(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
+    if (!getenv("DS4_CUDA_NO_SMALL_ROW_ATTN_RAW") &&
+        attention_small_online_try("raw", logical_tier, heads, sinks, q, raw_kv,
+                                   NULL, NULL, 0, n_tokens, 0, n_tokens,
+                                   n_tokens, 0, 0, window, 0, n_head,
+                                   head_dim)) {
+        return cuda_ok(cudaGetLastError(), "attention small raw launch");
+    }
     if (n_tokens > 1 && head_dim == 512 &&
         getenv("DS4_CUDA_NO_WINDOW_ATTENTION") == NULL &&
         (getenv("DS4_CUDA_WINDOW_ATTENTION") != NULL || (!g_quality_mode && n_tokens >= 128u))) {
@@ -19392,6 +20390,13 @@ static int attention_decode_batch_launch(
     const float *sinks = (const float *)cuda_resolve_weight_ptr(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
+    if (!getenv("DS4_CUDA_NO_SMALL_ROW_ATTN_DECODE") &&
+        attention_small_online_try("decode", logical_tier, heads, sinks, q, raw_kv,
+                                   comp_kv, comp_mask, use_comp_mask, n_tokens,
+                                   pos0, n_raw, raw_cap, raw_start, n_comp,
+                                   window, ratio, n_head, head_dim)) {
+        return cuda_ok(cudaGetLastError(), "attention small decode batch launch");
+    }
     if (g_n_gpus == 1 && !use_comp_mask &&
         n_tokens >= 128u && head_dim == kTTHeadDim && n_head == 64u &&
         window == kTTRawWindow && ratio != 0u && n_comp <= 32768u &&
@@ -19912,6 +20917,13 @@ static int attention_prefill_mixed_launch(
     const float *sinks = (const float *)cuda_resolve_weight_ptr(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
+    if (!getenv("DS4_CUDA_NO_SMALL_ROW_ATTN_MIXED") &&
+        attention_small_online_try("mixed", logical_tier, heads, sinks, q, raw_kv,
+                                   comp_kv, comp_mask, use_comp_mask, n_tokens,
+                                   0, n_tokens, n_tokens, 0, n_comp, window,
+                                   ratio, n_head, head_dim)) {
+        return cuda_ok(cudaGetLastError(), "attention small mixed prefill launch");
+    }
     if (!use_comp_mask && g_n_gpus == 1 && n_tokens >= 128u &&
         head_dim == kTTHeadDim && n_head == 64u &&
         window == kTTRawWindow && ratio != 0u && n_comp <= 32768u &&
@@ -29670,6 +30682,10 @@ static int cuda_stream_selected_cache_begin_load(
     if (allow_pool && slot_count == 6u && table->layer == 0u) {
         g_expert_pool.pass++;
         g_expert_pool_tokens++;   /* survives pool drop/release */
+        if ((g_expert_pool_tokens & 15u) == 0u) cuda_expert_pool_publish_stats();
+        /* Steady-state cascade traffic, one line per 4096 tokens: per-expert
+         * logging would drown the run in noise at 6 experts x 78 layers. */
+        if ((g_expert_pool_tokens & 4095u) == 0u) cuda_expert_pool_log_batch();
     }
     int pool_usable =
         allow_pool && slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS &&

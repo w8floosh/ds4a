@@ -15,6 +15,88 @@
 
 static const uint64_t DS4_GIB = 1024ull * 1024ull * 1024ull;
 
+/*
+ * --expert-pool-size parser.
+ *
+ * The value is a comma-separated budget list from the best tier to the worst,
+ * SSD excluded: GPU tiers in order, then the pinned RAM tier last. A token is
+ * `auto` (size from the free memory left after the core allocations) or a
+ * size in GiB (0 disables that tier's pool).
+ *
+ *   4 GPUs:  auto,auto,auto,auto,55GB   one token per tier
+ *   4 GPUs:  auto,55GB                  all GPU pools auto, RAM 55 GB
+ *   4 GPUs:  8GB,8GB                    tier0 8 GB, tiers1-3 8 GB, RAM auto
+ *   2 GPUs:  12GB,6GB,55GB              tier0 12 GB, tier1 6 GB, RAM 55 GB
+ *
+ * When fewer GPU tokens than GPU tiers are given, the last GPU token extends
+ * over the remaining tiers, which keeps the common "same pool on every card"
+ * case short.
+ */
+bool ds4_parse_expert_pool_sizes(const char           *s,
+                                 int                   n_gpu_tiers,
+                                 ds4_expert_pool_sizes *out) {
+    if (!s || !s[0] || !out || n_gpu_tiers < 1 ||
+        n_gpu_tiers > DS4_EXPERT_POOL_MAX_TIERS) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    char buf[256];
+    if (strlen(s) >= sizeof(buf)) return false;
+    memcpy(buf, s, strlen(s) + 1);
+
+    /* Split into tokens first: the assignment rule needs the count. */
+    const char *tok[DS4_EXPERT_POOL_MAX_TIERS + 1];
+    int ntok = 0;
+    char *p = buf;
+    while (p && *p) {
+        if (ntok == (int)(sizeof(tok) / sizeof(tok[0]))) return false;
+        char *comma = strchr(p, ',');
+        if (comma) *comma = '\0';
+        if (!p[0]) return false;                 /* empty token */
+        tok[ntok++] = p;
+        p = comma ? comma + 1 : NULL;
+    }
+    if (ntok < 1) return false;
+
+    uint64_t bytes[DS4_EXPERT_POOL_MAX_TIERS + 1] = {0};
+    bool     is_auto[DS4_EXPERT_POOL_MAX_TIERS + 1] = {false};
+    for (int i = 0; i < ntok; i++) {
+        if (!strcmp(tok[i], "auto")) {
+            is_auto[i] = true;
+        } else if (!strcmp(tok[i], "0")) {
+            bytes[i] = 0;                        /* explicit off */
+        } else if (!ds4_parse_gib_arg(tok[i], &bytes[i])) {
+            return false;
+        }
+    }
+
+    /* A single token names the RAM tier only: the GPU pools keep the auto
+     * sizing, which is what "let every card size itself" has to mean. */
+    if (ntok == 1) {
+        out->ram_set = !is_auto[0];
+        out->ram_bytes = is_auto[0] ? 0 : bytes[0];
+        return true;
+    }
+    const int n_gpu_tok = ntok - 1;
+    if (n_gpu_tok > n_gpu_tiers) return false;     /* too many GPU tokens */
+    const int last = ntok - 1;
+    out->ram_set = !is_auto[last];
+    out->ram_bytes = is_auto[last] ? 0 : bytes[last];
+    /* The first GPU token covers the leading tiers when the list is shorter
+     * than the tier count, so one budget can mean "every card". */
+    const int lead = n_gpu_tiers - n_gpu_tok + 1;
+    for (int t = 0; t < n_gpu_tiers; t++) {
+        const int src = t < lead ? 0 : t - lead + 1;
+        if (is_auto[src]) {
+            out->gpu_set[t] = false;               /* auto */
+        } else {
+            out->gpu_set[t] = true;
+            out->gpu_bytes[t] = bytes[src];
+        }
+    }
+    return true;
+}
+
 bool ds4_parse_gib_arg(const char *s, uint64_t *bytes) {
     if (bytes) *bytes = 0;
     if (!s || !s[0] || !bytes) return false;

@@ -455,6 +455,13 @@ int ds4_gpu_stream_expert_cache_seed_experts(
 int ds4_gpu_host_arena_configure(uint64_t bytes,
                                  uint64_t gate_expert_bytes,
                                  uint64_t down_expert_bytes);
+
+/* Routed-expert slot pool budget for one GPU tier (0 = the primary). Called
+ * once the core allocations (dense/non-routed weights, KV, buffers, prefill
+ * scratch, support model) are in place. bytes == 0 with set == 1 disables the
+ * pool on that tier; set == 0 sizes it from the free VRAM left at the first
+ * decode token. */
+int ds4_gpu_set_expert_pool_bytes(int tier, uint64_t bytes, int set);
 int ds4_gpu_host_arena_seed(const ds4_gpu_stream_expert_table *table,
                             const int32_t *expert_ids,
                             uint32_t n_experts);

@@ -294,6 +294,7 @@ test-rocm:
 	./tests/test_layer_pack
 	./tests/test_engine_mgpu_placement
 	./tests/test_gpu_args
+	./tests/test_expert_pool_size
 	./tests/test_gpu_args_cli.sh
 	./tests/test_prompt_prefix
 
@@ -728,6 +729,9 @@ tests/test_gpu_args.o: tests/test_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 tests/test_gpu_args: tests/test_gpu_args.o ds4_gpu_args_cpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_expert_pool_size: tests/test_expert_pool_size.o ds4_ssd.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 ds4_cpu_test_hooks.o: ds4.c ds4.h ds4_image.h ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -DDS4_TEST_HOOKS -c -o $@ ds4.c
 
@@ -863,6 +867,7 @@ test-frontends: ds4_test ds4_agent_test
 
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test cpu-dot-test test-session-state test-linux-memory test-engram \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
+	tests/test_expert_pool_size \
 	tests/test_gpu_roles tests/test_profiler tests/test_timeline \
 	tests/test_deepseek4_vision_image tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --validate-cases

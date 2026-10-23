@@ -20,6 +20,7 @@
 /tests/test_gpu_roles
 /tests/test_gpu_roles_cuda
 /tests/test_profiler
+/tests/test_expert_pool_size
 /tests/test_profiler_tty
 /tests/test_gpu_lookup_cache_strict
 /tests/test_gpu_model_cache

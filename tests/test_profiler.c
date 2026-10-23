@@ -126,6 +126,73 @@ int main(void) {
         ds4_profiler_reset_timing();
     }
 
+    /* Pool and speculative-cycle snapshots: the engine and the backend push
+     * them, so the report has to carry them even when no device row exists.
+     * They are what makes a decode-rate change attributable (cascade traffic,
+     * acceptance, verify cost) instead of a mystery in the token rate. */
+    {
+        ds4_profiler_pool_stats ps;
+        memset(&ps, 0, sizeof(ps));
+        ps.valid = 1;
+        ps.n_tiers = 2;
+        ps.slots_cap = 300;
+        ps.slots_used = 198;
+        ps.slots_free = 102;
+        ps.admit_streak = 2;
+        ps.idle_tokens = 64;
+        ps.admissions = 7;
+        ps.evictions = 3;
+        ps.idle_demotions = 2;
+        ps.deferred_first_sightings = 41;
+        ps.hit_lookups = 1000;
+        ps.hit_hits = 500;
+        ps.tier_device[0] = 0;
+        ps.tier_slots[0] = 200;
+        ps.tier_bytes[0] = 1ull << 30;
+        ps.tier_device[1] = 1;
+        ps.tier_slots[1] = 100;
+        ps.tier_bytes[1] = 1ull << 29;
+        ps.bytes = ps.tier_bytes[0] + ps.tier_bytes[1];
+        ds4_profiler_set_expert_pool(&ps);
+        const ds4_profiler_pool_stats *got = ds4_profiler_expert_pool();
+        check(got->valid && got->slots_used == 198 && got->n_tiers == 2,
+              "pool snapshot kept");
+
+        ds4_profiler_spec_stats ss;
+        memset(&ss, 0, sizeof(ss));
+        ss.valid = 1;
+        ss.dspark = 1;
+        ss.draft_width = 5;
+        ss.cycles = 10;
+        ss.proposed = 50;
+        ss.accepted = 30;
+        ss.no_room = 1;
+        ss.scheduler_skips = 2;
+        ss.propose_ms = 3.5;
+        ss.verify_ms = 40.0;
+        ds4_profiler_set_speculation(&ss);
+        const ds4_profiler_spec_stats *sgot = ds4_profiler_speculation();
+        check(sgot->valid && sgot->accepted == 30 && sgot->draft_width == 5,
+              "speculation snapshot kept");
+
+        static char buf[4096];
+        const size_t n = ds4_profiler_report(buf, sizeof(buf), -1, 0);
+        check(n > 0, "report written");
+        check(strstr(buf, "gpu expert pool: 300 slots") != NULL,
+              "report names the pool slots");
+        check(strstr(buf, "admit x2") != NULL, "report names the admit gate");
+        check(strstr(buf, "tier 1 dev 1: 100 slots") != NULL,
+              "report names each tier");
+        check(strstr(buf, "DSpark, draft width 5, 10 cycles") != NULL,
+              "report names the speculation");
+        check(strstr(buf, "60.00%") != NULL, "report acceptance rate");
+        ds4_profiler_set_expert_pool(NULL);
+        ds4_profiler_set_speculation(NULL);
+        check(!ds4_profiler_expert_pool()->valid &&
+              !ds4_profiler_speculation()->valid,
+              "snapshots cleared");
+    }
+
     if (fails) {
         printf("test_profiler: %d failure(s)\n", fails);
         return 1;
