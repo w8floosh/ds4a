@@ -194,9 +194,16 @@ typedef struct {
      * separate cudaMallocs fragment the remaining VRAM, so at 1024-token
      * prefill the last 672 MiB down table fails even with >1.5 GiB free. */
     int      slab_owned;
-    /* Fallback when the device slab does not fit: keep as much of gate/up in
-     * VRAM as fits and spill the rest to mapped host memory (zero-copy over
-     * PCIe). Slower, but keeps 1024-token prefill exact and quality-preserving. */
+    /* The device allocation itself, independent of the gate/up/down views. It
+     * survives every view change, so entering decode (or aliasing the pool)
+     * never frees it: the next prefill chunk and the decode pool reuse the
+     * same bytes instead of asking the allocator for 1.7 GiB again. */
+    void    *slab_base;
+    uint64_t slab_bytes;
+    int      staging_logged;  /* one line per run: how many records got VRAM */
+    /* Fallback when the device slab does not fit: the whole expert union moves
+     * to mapped host memory (zero-copy over PCIe). Slower, but keeps prefill
+     * exact, and never leaves one expert split across two memories. */
     int      gate_host_mapped;
     void    *gate_host_raw;
     int      up_host_mapped;
@@ -492,12 +499,13 @@ static void cuda_expert_pool_env_read_once(void) {
  * Q8 caches, the model slab, the auto probe), and each of them subtracting
  * its own sliver from the same edge is how a session ends up at 10 MiB free
  * and then dies in a mid-decode cudaMalloc with no hint of which step spent
- * the reserve. One named floor, applied by every budget computation, keeps
- * the card's last 100 MiB out of reach by construction and turns the
+ * the reserve. One named headroom, applied by every budget computation, keeps
+ * the card's last 128 MiB out of reach by construction and turns the
  * exception into a logged diagnostic (ds4_gpu_vram_headroom_check) instead
- * of an OOM three minutes later.
+ * of an OOM three minutes later. 128 MiB is the driver's own allocation
+ * granularity, so the plan arithmetic and the allocator agree on the edge.
  */
-#define DS4_CUDA_VRAM_HEADROOM_MIB 100
+#define DS4_CUDA_VRAM_HEADROOM_MIB 128
 static uint64_t g_vram_headroom_bytes;
 static int      g_vram_headroom_read;
 static int      g_vram_floor_reported;   /* already logged one crossing */
@@ -535,16 +543,12 @@ static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
         (void)cudaGetLastError();
         return 0;
     }
-    /* Keep a floor reserve for KV/scratch growth, capped so a large card
-     * does not give the pool an unbounded share. Then use at most 3/4 of
-     * what remains: the pool is a speed cache, never a correctness need. */
-    uint64_t reserve = (uint64_t)free_bytes / 8u;
-    if (reserve < (64ull << 20)) reserve = 64ull << 20;
-    if (reserve > (768ull << 20)) reserve = 768ull << 20;
-    const uint64_t floor_bytes = ds4_gpu_vram_headroom_bytes();
-    if (reserve < floor_bytes) reserve = floor_bytes;
-    uint64_t budget = free_bytes > reserve ? (uint64_t)free_bytes - reserve : 0;
-    budget -= budget / 10u;
+    /* Every byte above the one headroom belongs to the pool while decode
+     * runs: prefill drops the pool before it stages, so the two phases never
+     * compete for the same VRAM and there is no second reserve to subtract.
+     * Growth that arrives later (scratch, KV stretch) still has an escape:
+     * the OOM relief path drops the pool and it re-arms when VRAM frees. */
+    const uint64_t budget = cuda_vram_room((uint64_t)free_bytes);
     uint64_t slots = budget / per_expert_bytes;
     if (slots > DS4_CUDA_EXPERT_POOL_MAX_SLOTS) {
         slots = DS4_CUDA_EXPERT_POOL_MAX_SLOTS;
@@ -729,21 +733,6 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
             if (want == 0) want = 1;
         } else {
             want = cuda_expert_pool_auto_cap(per_expert);
-            /* Falling back to the primary (no peer tier to host the pool):
-             * keep a prefill-sized slice free so the transient prefill
-             * activation buffers still fit. auto_cap's own reserve (<=768 MiB)
-             * is sized for a pure cache tier, not the compute device. */
-            if (t == 0 && !skip_primary) {
-                size_t f = 0, tot = 0;
-                if (cudaMemGetInfo(&f, &tot) == cudaSuccess) {
-                    const uint64_t keep = 1024ull << 20;
-                    const uint64_t room = f > keep ? (uint64_t)f - keep : 0;
-                    const uint64_t slots = per_expert ? room / per_expert : 0;
-                    if (slots < want) want = (uint32_t)slots;
-                } else {
-                    (void)cudaGetLastError();
-                }
-            }
         }
         const uint32_t got =
             cuda_expert_pool_alloc_tier(p, t, want, gate_bytes, down_bytes);
@@ -1255,27 +1244,10 @@ static void cuda_stream_selected_cache_release(void) {
     /* In the in-place fast path the weight pointers borrow the resident pool;
      * freeing them here would corrupt the pool. Only the slot-id buffer is
      * owned by the cache then. */
-    if (!g_stream_selected_cache.aliased) {
-        if (g_stream_selected_cache.slab_owned) {
-            /* One device base covers gate/up (down may be the host alias). */
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-        } else {
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-            if (!g_stream_selected_cache.up_host_mapped &&
-                g_stream_selected_cache.up_ptr) {
-                (void)cudaFree(g_stream_selected_cache.up_ptr);
-            }
-            if (!g_stream_selected_cache.down_host_mapped &&
-                g_stream_selected_cache.down_ptr) {
-                (void)cudaFree(g_stream_selected_cache.down_ptr);
-            }
-        }
+    if (!g_stream_selected_cache.aliased && g_stream_selected_cache.slab_base) {
+        (void)cudaFree(g_stream_selected_cache.slab_base);
+        g_stream_selected_cache.slab_base = NULL;
+        g_stream_selected_cache.slab_bytes = 0;
     }
     cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
                                      &g_stream_selected_cache.gate_host_raw);
@@ -30326,31 +30298,26 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
         return 0;
     }
     if (g_stream_selected_cache.slab_owned &&
+        g_stream_selected_cache.slab_base &&
         g_stream_selected_cache.gate_capacity >= gate_bytes &&
         g_stream_selected_cache.up_capacity >= up_bytes &&
         g_stream_selected_cache.down_capacity >= down_bytes) {
+        /* The bytes are already ours; only the views may have been pointed at
+         * the pool by the decode fast path. Rebuild them from the slab. */
+        char *base = (char *)g_stream_selected_cache.slab_base;
+        g_stream_selected_cache.gate_ptr = base;
+        g_stream_selected_cache.up_ptr =
+            base + g_stream_selected_cache.gate_capacity;
+        g_stream_selected_cache.down_ptr =
+            base + g_stream_selected_cache.gate_capacity +
+            g_stream_selected_cache.up_capacity;
+        g_stream_selected_cache.aliased = 0;
         return 1;
     }
-    if (g_stream_selected_cache.gate_ptr) {
-        if (g_stream_selected_cache.slab_owned) {
-            /* One device base covers gate/up (down may be the host alias). */
-            if (!g_stream_selected_cache.gate_host_mapped) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-        } else {
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-            if (!g_stream_selected_cache.up_host_mapped &&
-                g_stream_selected_cache.up_ptr) {
-                (void)cudaFree(g_stream_selected_cache.up_ptr);
-            }
-            if (!g_stream_selected_cache.down_host_mapped &&
-                g_stream_selected_cache.down_ptr) {
-                (void)cudaFree(g_stream_selected_cache.down_ptr);
-            }
-        }
+    if (g_stream_selected_cache.slab_base) {
+        (void)cudaFree(g_stream_selected_cache.slab_base);
+        g_stream_selected_cache.slab_base = NULL;
+        g_stream_selected_cache.slab_bytes = 0;
     }
     cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
                                      &g_stream_selected_cache.gate_host_raw);
@@ -30365,14 +30332,16 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
     g_stream_selected_cache.up_capacity = 0;
     g_stream_selected_cache.down_capacity = 0;
     g_stream_selected_cache.slab_owned = 0;
+    g_stream_selected_cache.staging_logged = 0;
 
     const uint64_t total = gate_bytes + up_bytes + down_bytes;
     if (total > (uint64_t)SIZE_MAX) return 0;
     void *base = NULL;
-    /* Prefill staging is an acceleration with mapped-host spill levels one
-     * branch below, so it is exactly the kind of allocation that must not
-     * spend the device floor: when the slab does not fit above it, take the
-     * spill level instead of the reserve. */
+    /* Phases never share the device. Prefill stages the layer's whole expert
+     * union, decode owns the slot pool; handing the pool's VRAM back here is
+     * what lets the union fit as one slab instead of spilling, and the pool
+     * re-arms from free VRAM on the next decode token. */
+    if (!cuda_stream_selected_vram_fits(total)) cuda_expert_pool_drop();
     cudaError_t err = cudaErrorMemoryAllocation;
     if (cuda_stream_selected_vram_fits(total)) {
         err = cudaMalloc(&base, (size_t)total);
@@ -30385,70 +30354,19 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
         }
     }
     if (err != cudaSuccess) {
-        /* Spill levels, most VRAM first:
-         *   1. gate+up in VRAM, down in mapped host;
-         *   2. gate in VRAM, up+down in mapped host;
-         *   3. gate+up+down in mapped host.
-         * The kernels read host tables zero-copy over PCIe. Slower, but keeps
-         * 1024-token prefill exact at larger contexts instead of failing. */
-        void *gbase = NULL;
+        /* Whole-expert staging is all-or-nothing: gate, up and down of one
+         * expert form a single record, so a slab that does not fit drops the
+         * entire union to mapped host memory. Splitting tensors across the
+         * bus would put one expert in two memories, which the kernels and the
+         * residency accounting must never see. */
+        size_t dfree = 0, dtotal = 0;
+        (void)cudaMemGetInfo(&dfree, &dtotal);
+        fprintf(stderr,
+                "ds4: CUDA prefill staging: %.2f GiB slab did not fit (free "
+                "%.2f GiB, room %.2f GiB)\n",
+                (double)total / 1073741824.0, (double)dfree / 1073741824.0,
+                (double)cuda_vram_room((uint64_t)dfree) / 1073741824.0);
         void *gdev = NULL, *udev = NULL, *ddev = NULL;
-        if (cuda_stream_selected_vram_fits(gate_bytes + up_bytes) &&
-            cudaMalloc(&gbase, (size_t)(gate_bytes + up_bytes)) == cudaSuccess &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
-            g_stream_selected_cache.gate_ptr = (char *)gbase;
-            g_stream_selected_cache.up_ptr = (char *)gbase + gate_bytes;
-            g_stream_selected_cache.down_ptr = (char *)ddev;
-            g_stream_selected_cache.gate_capacity = gate_bytes;
-            g_stream_selected_cache.up_capacity = up_bytes;
-            g_stream_selected_cache.down_capacity = down_bytes;
-            g_stream_selected_cache.slab_owned = 1;
-            g_stream_selected_cache.down_host_mapped = 1;
-            fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate/up %.0f MiB in VRAM, "
-                    "down %.0f MiB in mapped host memory (slow path)\n",
-                    (double)(gate_bytes + up_bytes) / 1048576.0,
-                    (double)down_bytes / 1048576.0);
-            (void)cudaGetLastError();
-            return 1;
-        }
-        if (gbase) (void)cudaFree(gbase);
-        gbase = NULL;
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
-                                         &g_stream_selected_cache.down_host_raw);
-        (void)cudaGetLastError();
-
-        if (cuda_stream_selected_vram_fits(gate_bytes) &&
-            cudaMalloc(&gbase, (size_t)gate_bytes) == cudaSuccess &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.up_host_raw, &udev, up_bytes) &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
-            g_stream_selected_cache.gate_ptr = (char *)gbase;
-            g_stream_selected_cache.up_ptr = (char *)udev;
-            g_stream_selected_cache.down_ptr = (char *)ddev;
-            g_stream_selected_cache.gate_capacity = gate_bytes;
-            g_stream_selected_cache.up_capacity = up_bytes;
-            g_stream_selected_cache.down_capacity = down_bytes;
-            g_stream_selected_cache.slab_owned = 0;
-            g_stream_selected_cache.up_host_mapped = 1;
-            g_stream_selected_cache.down_host_mapped = 1;
-            fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate %.0f MiB in VRAM, "
-                    "up+down %.0f MiB in mapped host memory (slow path)\n",
-                    (double)gate_bytes / 1048576.0,
-                    (double)(up_bytes + down_bytes) / 1048576.0);
-            (void)cudaGetLastError();
-            return 1;
-        }
-        if (gbase) (void)cudaFree(gbase);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.up_host_mapped,
-                                         &g_stream_selected_cache.up_host_raw);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
-                                         &g_stream_selected_cache.down_host_raw);
-        (void)cudaGetLastError();
-
         if (cuda_stream_selected_host_attach(
                     &g_stream_selected_cache.gate_host_raw, &gdev, gate_bytes) &&
             cuda_stream_selected_host_attach(
@@ -30466,9 +30384,9 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
             g_stream_selected_cache.up_host_mapped = 1;
             g_stream_selected_cache.down_host_mapped = 1;
             fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate/up/down %.0f MiB in mapped "
-                    "host memory (slowest path)\n",
-                    (double)total / 1048576.0);
+                    "ds4: CUDA prefill staging: all %.2f GiB of expert records "
+                    "in mapped host memory (whole-expert fallback)\n",
+                    (double)total / 1073741824.0);
             (void)cudaGetLastError();
             return 1;
         }
@@ -30493,6 +30411,8 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
         (void)cudaGetLastError();
         return 0;
     }
+    g_stream_selected_cache.slab_base = base;
+    g_stream_selected_cache.slab_bytes = total;
     g_stream_selected_cache.gate_ptr = (char *)base;
     g_stream_selected_cache.up_ptr = (char *)base + gate_bytes;
     g_stream_selected_cache.down_ptr = (char *)base + gate_bytes + up_bytes;
@@ -31082,7 +31002,10 @@ static int cuda_stream_selected_cache_begin_load(
         }
         if (all_tier0) {
             if (!g_stream_selected_cache.aliased) {
-                cuda_stream_selected_cache_release();  /* drop any old table */
+                /* Hand the table over instead of dropping it: the slab stays
+                 * allocated (see slab_base) and only the views move to the
+                 * pool, so prefill and decode keep sharing one allocation. */
+                g_stream_selected_cache.valid = 0;
             }
             if (ds4_gpu_set_current_device(0) != 0 ||
                 !cuda_stream_selected_ensure_i32(slot_count)) {
@@ -31163,6 +31086,23 @@ static int cuda_stream_selected_cache_begin_load(
     }
     ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_ALLOC, prof_dst,
                                prof_now_ns() - stage_t_alloc0, 1, 0);
+    /* Prefill reports how many whole expert records it got into VRAM. A
+     * partial set is the whole-expert equivalent of the old tensor spill and
+     * must never be silent: staging is all-or-nothing per record, so either
+     * every selected expert is in VRAM or the union runs from host. */
+    if (slot_count > CUDA_STREAM_DECODE_SIZED_SLOTS &&
+        !g_stream_selected_cache.gate_host_mapped &&
+        !g_stream_selected_cache.up_host_mapped &&
+        !g_stream_selected_cache.down_host_mapped &&
+        !g_stream_selected_cache.staging_logged) {
+        g_stream_selected_cache.staging_logged = 1;
+        fprintf(stderr,
+                "ds4: CUDA prefill staging: %llu of %llu experts in VRAM "
+                "(%.2f GiB, whole records)\n",
+                (unsigned long long)table_count,
+                (unsigned long long)table->n_total_expert,
+                (double)(table_gate_bytes * 2u + table_down_bytes) / 1073741824.0);
+    }
     /* With the down table in host memory, pool-to-table D2D copies would need
      * a D2H path; skip the pool and stream this layer's misses instead. */
     if (g_stream_selected_cache.down_host_mapped || g_stream_selected_cache.up_host_mapped || g_stream_selected_cache.gate_host_mapped) pool_usable = 0;
