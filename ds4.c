@@ -43163,7 +43163,7 @@ static void ds4_engine_print_startup_memory(
             if (chunk != wanted) {
                 fprintf(stderr,
                         "ds4: prefill chunk %u -> %u (device %d has %.2f GiB "
-                        "free; %.2f GiB plan + %.2f GiB headroom does not fit)\n",
+                        "free; %.2f GiB plan + %.2f GiB floor does not fit)\n",
                         wanted, chunk, dev,
                         ds4_bytes_to_gib(free_b),
                         ds4_bytes_to_gib(plan.total),
