@@ -2015,9 +2015,18 @@ static void *g_model_stage_raw[4];
 static void *g_model_stage[4];
 static cudaEvent_t g_model_stage_event[4];
 static uint64_t g_model_stage_bytes;
-static void *g_stream_selected_stage_raw[8];
-static void *g_stream_selected_stage[8];
-static cudaEvent_t g_stream_selected_stage_event[8];
+/* Waves that run before a pinned stage bank is reused. The wave loop moves
+ * four tensor jobs per wave; one fully-missed decode layer costs 6 experts
+ * x 3 tensor reads = up to 18 jobs, so 6 banks keep every wave of a layer
+ * on its own bank and the reload wait falls to zero for the decode path
+ * (a prefill miss list just stalls 3x later in its long wave chain).
+ * Each buffer is one expert tensor (<= max(gate,down) bytes + align), so
+ * 24 buffers stay ~63 MiB of pinned host RAM even for large experts. */
+#define DS4_CUDA_STAGE_BANKS 6
+#define DS4_CUDA_STAGE_BANK_BUFFERS (DS4_CUDA_STAGE_BANKS * 4)
+static void *g_stream_selected_stage_raw[DS4_CUDA_STAGE_BANK_BUFFERS];
+static void *g_stream_selected_stage[DS4_CUDA_STAGE_BANK_BUFFERS];
+static cudaEvent_t g_stream_selected_stage_event[DS4_CUDA_STAGE_BANK_BUFFERS];
 /* Brackets around a layer's H2D copies, so the timeline can show how long the
  * link was copying instead of how long the layer waited for its experts. */
 static cudaEvent_t g_stream_dma_event[2];
@@ -3989,7 +3998,7 @@ static void cuda_model_direct_fd_ensure(void) {
 }
 
 static void cuda_stream_selected_stage_release(void) {
-    for (size_t i = 0; i < 8; i++) {
+    for (size_t i = 0; i < DS4_CUDA_STAGE_BANK_BUFFERS; i++) {
         if (g_stream_selected_stage_event[i]) {
             (void)cudaEventDestroy(g_stream_selected_stage_event[i]);
             g_stream_selected_stage_event[i] = NULL;
@@ -4019,7 +4028,7 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
         (void)cudaGetLastError();
         return 0;
     }
-    for (size_t i = 0; i < 8; i++) {
+    for (size_t i = 0; i < DS4_CUDA_STAGE_BANK_BUFFERS; i++) {
         err = cudaMallocHost(&g_stream_selected_stage_raw[i], (size_t)bytes);
         if (err != cudaSuccess) {
             fprintf(stderr,
@@ -32127,11 +32136,10 @@ static int cuda_stream_selected_cache_begin_load(
         }
     }
 
-    /*
-     * Miss uploads run in parallel pread waves (up to four in flight, one
-     * pinned stage each), then async H2D copies; resident hits are D2D
-     * copies on the same upload stream after their source is resident.
-     */
+    /* Miss uploads run in parallel pread waves (four pinned stages in
+     * flight, DS4_CUDA_STAGE_BANKS waves before a bank is reused), then
+     * async H2D copies; resident hits are D2D copies on the same upload
+     * stream after their source is resident. */
     if (ext_jobs != 0) {
         const uint64_t max_tensor = table->gate_expert_bytes >
             table->down_expert_bytes ? table->gate_expert_bytes :
@@ -32263,7 +32271,8 @@ static int cuda_stream_selected_cache_begin_load(
             }
         }
         for (uint32_t w = 0; w < n_waves; w++) {
-            const uint32_t stage_base = (w & 1u) ? 4u : 0u;
+            const uint32_t stage_base =
+                (w % DS4_CUDA_STAGE_BANKS) * 4u;
             cuda_pread_job pj[4];
             int npj = 0;
             for (; npj < 4 && job_i < n_jobs; npj++, job_i++) {
@@ -32274,8 +32283,12 @@ static int cuda_stream_selected_cache_begin_load(
                 pj[npj].use_page_cache = g_stream_keep_expert_cache != 0;
                 pj[npj].ok = 0;
             }
-            /* Wait for the copies of the wave that used this stage bank. */
-            if (w >= 2) {
+            /* Wait for the copies of the wave that used this stage bank.
+             * With DS4_CUDA_STAGE_BANKS banks the reuse distance spans
+             * that many waves: the DMA of bank w-6 usually finished while
+             * waves w-5..w-1 preaded and copied, so decode's <=18-job
+             * layer miss never waits here at all. */
+            if (w >= DS4_CUDA_STAGE_BANKS) {
                 const uint64_t stage_t_stall0 = prof_now_ns();
                 for (int i = 0; i < 4; i++) {
                     if (cudaEventSynchronize(
