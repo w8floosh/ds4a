@@ -151,7 +151,7 @@ uint64_t ds4_gpu_tier_free_vram(int logical_tier) {
  * headroom is one number for all of them), so non-CUDA builds answer with the
  * same default and treat the check as a no-op. */
 #if defined(DS4_NO_GPU) || defined(__APPLE__)
-uint64_t ds4_gpu_vram_headroom_bytes(void) { return 100ull << 20; }
+uint64_t ds4_gpu_vram_headroom_bytes(void) { return 128ull << 20; }
 void ds4_gpu_vram_headroom_check(const char *phase) { (void)phase; }
 #endif
 
@@ -5335,6 +5335,10 @@ static uint32_t ds4_streaming_cache_experts_for_byte_budget(
 }
 
 #ifndef DS4_NO_GPU
+/* True while the chunked prefill loop encodes the chunk that ends at the
+ * prompt boundary; the CUDA streaming table carries it to the seed path. */
+static int g_graph_prefill_last_chunk;
+
 static ds4_gpu_stream_expert_table graph_stream_expert_table_make(
         const ds4_model         *model,
         const ds4_layer_weights *layer,
@@ -5359,6 +5363,9 @@ static ds4_gpu_stream_expert_table graph_stream_expert_table_make(
      * columns, so this is the same shape the loader already multiplies. */
     table.n_embd = layer->ffn_gate_exps ? (uint32_t)layer->ffn_gate_exps->dim[1] : 0;
     table.n_ff_exp = layer->ffn_gate_exps ? (uint32_t)layer->ffn_gate_exps->dim[0] : 0;
+    table.n_layer = DS4_N_LAYER;
+    table.n_expert_used = DS4_N_EXPERT_USED;
+    table.prefill_last = g_graph_prefill_last_chunk;
     return table;
 }
 #endif
@@ -16990,6 +16997,18 @@ typedef struct {
     bool batch_routed_mid_is_f16;
     ds4_gpu_tensor *batch_ffn_out_by_tier[DS4_MAX_GPUS];
     bool owns_prefill_workspace;
+    /* Phase-owned scratch (SSD streaming lanes). The chunked-prefill batch
+     * set and the indexer score/mask rows are sized for a prefill chunk and
+     * are dead once the chunk is done; a decode step keeps only a handful of
+     * rows of each. They are given back at the decode boundary and rebuilt by
+     * the next batch prefill, so the VRAM serves the phase that needs it. */
+    bool prefill_workspace_shared_out;
+    uint32_t prefill_used_tiers;
+    uint32_t prefill_q_rank;
+    uint32_t prefill_shared_dim;
+    uint32_t prefill_routed_mid_dim;
+    uint32_t used_tiers;
+    uint32_t comp_rows;
     bool materialize_ffn_out;
     /* Class P (replicated per tier — this is
      * consumed in per-layer attn/FFN kernels, NOT embedding-only). Read-only
@@ -17554,6 +17573,7 @@ static void metal_graph_free_prefill_workspace(ds4_gpu_graph *g) {
 
 /* Release every Metal tensor owned by the whole-model graph runtime. */
 static void metal_graph_free(ds4_gpu_graph *g) {
+    ds4_gpu_profiler_clear_graph_vram();
     /* Captured decode-island graphs bake this graph's buffer addresses
      * into their kernel nodes; retire them before the buffers go away. */
     ds4_gpu_decode_graphs_invalidate();
@@ -18282,11 +18302,14 @@ static bool metal_graph_needs_ffn_out(const ds4_gpu_graph *g, uint32_t il, uint3
  * created on demand the first time a layer that materializes ffn_out runs
  * on a tier; subsequent visits to the same tier reuse the existing slot.
  * Single-tier paths: active_tier == 0 always, behavior unchanged. */
+static void metal_graph_publish_vram(const ds4_gpu_graph *g);
+
 static bool metal_graph_ensure_ffn_out(ds4_gpu_graph *g) {
     const int t = g->active_tier;
     if (!g->ffn_out_by_tier[t]) {
         g->ffn_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(
                 t, (uint64_t)DS4_N_EMBD * sizeof(float));
+        if (g->ffn_out_by_tier[t]) metal_graph_publish_vram(g);
     }
     return g->ffn_out_by_tier[t] != NULL;
 }
@@ -18296,6 +18319,7 @@ static bool metal_graph_ensure_batch_ffn_out_on(ds4_gpu_graph *g, int t) {
     if (!g->batch_ffn_out_by_tier[t]) {
         g->batch_ffn_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(
                 t, (uint64_t)g->prefill_cap * DS4_N_EMBD * sizeof(float));
+        if (g->batch_ffn_out_by_tier[t]) metal_graph_publish_vram(g);
     }
     return g->batch_ffn_out_by_tier[t] != NULL;
 }
@@ -18774,8 +18798,285 @@ static uint32_t metal_graph_cuda_tp_output_tiers(
                                                     tiers);
 }
 
+/* Graph VRAM bookkeeping for the profiler. The engine is the only layer that
+ * knows what each tensor means, so it sums the live layout into purpose
+ * buckets and publishes them; the backend then only adds its own allocations
+ * (expert pool, staging, scratch). Every bucket is a real component, and the
+ * small remainder the allocator holds outside the named graph buffers is
+ * reported as "graph aux", never as an unnamed other. */
+static uint64_t graph_vram_tensor(const ds4_gpu_tensor *t) {
+    return t ? ds4_gpu_tensor_bytes(t) : 0;
+}
+
+static void metal_graph_publish_vram(const ds4_gpu_graph *g) {
+    if (!g) {
+        ds4_gpu_profiler_clear_graph_vram();
+        return;
+    }
+    ds4_gpu_graph_vram v[DS4_MAX_GPUS];
+    memset(v, 0, sizeof(v));
+#define GV_ADD(tier, field, bucket) \
+    do { if ((tier) >= 0 && (tier) < DS4_MAX_GPUS) \
+        v[tier].bucket += graph_vram_tensor(g->field); } while (0)
+#define GV_ADD_TIER(field, bucket) \
+    do { for (int t = 0; t < DS4_MAX_GPUS; t++) \
+        v[t].bucket += graph_vram_tensor(g->field[t]); } while (0)
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const int lt = g->placement ? g->placement[il + 1] : 0;
+        GV_ADD(lt, layer_raw_cache[il], kv_raw_bytes);
+        GV_ADD(lt, layer_raw_cache_tp[il], kv_raw_bytes);
+        GV_ADD(lt, layer_attn_comp_cache[il], kv_comp_bytes);
+        GV_ADD(lt, layer_attn_comp_cache_tp[il], kv_comp_bytes);
+        GV_ADD(lt, layer_index_comp_cache[il], kv_comp_bytes);
+        GV_ADD(lt, layer_attn_state_kv[il], kv_state_bytes);
+        GV_ADD(lt, layer_attn_state_score[il], kv_state_bytes);
+        GV_ADD(lt, layer_index_state_kv[il], kv_state_bytes);
+        GV_ADD(lt, layer_index_state_score[il], kv_state_bytes);
+        GV_ADD(lt, spec_attn_state_kv[il], spec_bytes);
+        GV_ADD(lt, spec_attn_state_score[il], spec_bytes);
+        GV_ADD(lt, spec_prefix1_attn_state_kv[il], spec_bytes);
+        GV_ADD(lt, spec_prefix1_attn_state_score[il], spec_bytes);
+        GV_ADD(lt, spec_index_state_kv[il], spec_bytes);
+        GV_ADD(lt, spec_index_state_score[il], spec_bytes);
+        GV_ADD(lt, spec_prefix1_index_state_kv[il], spec_bytes);
+        GV_ADD(lt, spec_prefix1_index_state_score[il], spec_bytes);
+    }
+
+    /* Decode scratch: one persistent set per tier. */
+    GV_ADD_TIER(cur_hc_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(flat_hc_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(hc_mix_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(hc_split_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(attn_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(attn_norm_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(qr_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(qr_norm_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(q_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(kv_raw_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(kv_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(comp_kv_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(comp_sc_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(index_comp_kv_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(index_comp_sc_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(attn_comp_stage_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(indexer_q_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(indexer_weights_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(indexer_scores_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(comp_mask_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(comp_selected_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(heads_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(attn_low_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(attn_out_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(after_attn_hc_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(ffn_cur_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(ffn_norm_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(shared_gate_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(shared_up_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(shared_mid_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(shared_out_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(router_logits_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(router_probs_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(router_selected_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(router_weights_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(routed_gate_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(routed_up_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(routed_mid_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(routed_down_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(routed_out_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(ffn_out_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(after_ffn_hc_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(tp_peer_tmp_by_tier, decode_workspace_bytes);
+    GV_ADD_TIER(directional_steering_dirs_by_tier, decode_workspace_bytes);
+
+    /* Chunked-prefill scratch: the batch set that scales with prefill_cap. */
+    for (int t = 0; t < DS4_MAX_GPUS; t++)
+        if (g->prefill_tokens_by_tier[t])
+            v[t].prefill_workspace_bytes +=
+                graph_vram_tensor(g->prefill_tokens_by_tier[t]);
+    GV_ADD_TIER(batch_cur_hc_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_next_hc_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_flat_hc_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_hc_mix_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_hc_split_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_attn_cur_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_attn_norm_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_qr_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_qr_norm_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_q_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_kv_raw_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_kv_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_comp_kv_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_comp_sc_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_indexer_q_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_indexer_weights_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_heads_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_attn_low_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_attn_out_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_group_tmp_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_low_tmp_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_after_attn_hc_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_ffn_cur_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_ffn_norm_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_shared_gate_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_shared_up_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_shared_mid_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_shared_out_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_router_logits_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_router_probs_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_router_selected_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_router_weights_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_routed_gate_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_routed_up_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_routed_mid_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_routed_down_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_routed_out_by_tier, prefill_workspace_bytes);
+    GV_ADD_TIER(batch_ffn_out_by_tier, prefill_workspace_bytes);
+    GV_ADD(0, batch_q_half, prefill_workspace_bytes);
+    GV_ADD(0, prefill_seed_router_selected, prefill_workspace_bytes);
+
+    /* Output head and its logits live on the head tier. MTP is draft-model
+     * state, not output state: it is allocated outside the placement but it
+     * belongs to the same speculative machinery as DSpark, so report both
+     * under one "draft model" row instead of hiding MTP in the output row. */
+    for (int t = 0; t < DS4_MAX_GPUS; t++) {
+        v[t].output_bytes += graph_vram_tensor(g->output_pre_by_tier[t]);
+        v[t].output_bytes += graph_vram_tensor(g->output_weights_by_tier[t]);
+        v[t].output_bytes += graph_vram_tensor(g->output_embd_by_tier[t]);
+        v[t].output_bytes += graph_vram_tensor(g->output_norm_by_tier[t]);
+        v[t].output_bytes += graph_vram_tensor(g->logits_by_tier[t]);
+    }
+    GV_ADD(0, mtp_embed, spec_bytes);
+    GV_ADD(0, mtp_enorm, spec_bytes);
+    GV_ADD(0, mtp_eproj, spec_bytes);
+    GV_ADD(0, mtp_eproj_hc, spec_bytes);
+    GV_ADD(0, mtp_hnorm_hc, spec_bytes);
+    GV_ADD(0, mtp_hproj_hc, spec_bytes);
+    GV_ADD(0, mtp_input_hc, spec_bytes);
+    GV_ADD(0, mtp_state_hc, spec_bytes);
+    GV_ADD(0, mtp_next_hc, spec_bytes);
+    GV_ADD(0, mtp_raw_cache, spec_bytes);
+    GV_ADD(g->head_tier, spec_logits, spec_bytes);
+    GV_ADD(g->dspark_exec_tier, dspark_logits, spec_bytes);
+    GV_ADD(g->dspark_exec_tier, dspark_target_hidden_exec, spec_bytes);
+    GV_ADD(g->dspark_exec_tier, dspark_target_hidden_batch_exec, spec_bytes);
+    for (int i = 0; i < DS4_DSPARK_MAX_STAGES; i++)
+        GV_ADD(g->dspark_exec_tier, dspark_raw_cache[i], spec_bytes);
+
+    for (int t = 0; t < DS4_MAX_GPUS; t++)
+        ds4_gpu_profiler_set_graph_vram(t, &v[t]);
+#undef GV_ADD
+#undef GV_ADD_TIER
+}
+
+
 static uint64_t metal_graph_q8_0_row_bytes(uint64_t in_dim) {
     return ((in_dim + 31u) / 32u) * 34u;
+}
+
+static bool metal_graph_prefill_workspace_present(const ds4_gpu_graph *g) {
+    if (!g || g->prefill_used_tiers == 0) return false;
+    for (int t = 0; t < DS4_MAX_GPUS; t++)
+        if ((g->prefill_used_tiers & (1u << t)) != 0 &&
+            g->batch_cur_hc_by_tier[t] != NULL)
+            return true;
+    return false;
+}
+
+/* Allocate the chunked-prefill batch set for every tier that runs prefill
+ * kernels. The shapes are captured in the graph so this can run long after
+ * the weights handles are gone. */
+static bool metal_graph_alloc_prefill_workspace(ds4_gpu_graph *g) {
+    const uint64_t pc = g->prefill_cap;
+    const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
+    const uint64_t mix_hc = 2ull * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
+    const uint64_t q_rank = g->prefill_q_rank;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t low_dim = (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O;
+    const uint64_t group_dim =
+        (uint64_t)DS4_N_HEAD_DIM * (DS4_N_HEAD / DS4_N_OUT_GROUP);
+    const uint64_t shared_dim = g->prefill_shared_dim;
+    const uint64_t routed_mid_dim = g->prefill_routed_mid_dim;
+    const uint64_t comp_width_max =
+        2ull * (DS4_N_HEAD_DIM > DS4_N_INDEXER_HEAD_DIM
+                    ? DS4_N_HEAD_DIM
+                    : DS4_N_INDEXER_HEAD_DIM);
+    const uint64_t indexer_q_dim =
+        (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
+    bool ok = true;
+#define DS4_PREFILL_ALLOC(field, bytes)                                    \
+    do {                                                                   \
+        g->field##_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (bytes));   \
+        ok = ok && g->field##_by_tier[t] != NULL;                          \
+    } while (0)
+    g->prefill_tokens_by_tier[g->emb_tier] =
+        ds4_gpu_tensor_alloc_ptr_on(g->emb_tier, pc * sizeof(int32_t));
+    ok = ok && g->prefill_tokens_by_tier[g->emb_tier] != NULL;
+    for (int t = 0; t < DS4_MAX_GPUS; t++) {
+        if ((g->prefill_used_tiers & (1u << t)) == 0) continue;
+        DS4_PREFILL_ALLOC(batch_cur_hc, pc * hc_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_next_hc, pc * hc_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_flat_hc, pc * hc_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_hc_mix, pc * mix_hc * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_hc_split, pc * mix_hc * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_attn_cur, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_attn_norm, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_qr, pc * q_rank * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_qr_norm, pc * q_rank * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_q, pc * q_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_kv_raw, pc * DS4_N_HEAD_DIM * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_kv, pc * DS4_N_HEAD_DIM * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_comp_kv, pc * comp_width_max * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_comp_sc, pc * comp_width_max * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_indexer_q, pc * indexer_q_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_indexer_weights,
+                          pc * DS4_N_INDEXER_HEAD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_heads, pc * q_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_attn_low, pc * low_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_attn_out, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_group_tmp, pc * group_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_low_tmp, pc * DS4_N_LORA_O * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_after_attn_hc, pc * hc_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_ffn_cur, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_ffn_norm, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_shared_gate, pc * shared_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_shared_up, pc * shared_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_shared_mid, pc * shared_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_shared_out, pc * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_router_logits, pc * DS4_N_EXPERT * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_router_probs, pc * DS4_N_EXPERT * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_router_selected,
+                          pc * DS4_N_EXPERT_USED * sizeof(int));
+        DS4_PREFILL_ALLOC(batch_router_weights,
+                          pc * DS4_N_EXPERT_USED * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_routed_gate,
+                          pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_routed_up,
+                          pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_routed_mid,
+                          pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_routed_down,
+                          pc * DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float));
+        DS4_PREFILL_ALLOC(batch_routed_out, pc * DS4_N_EMBD * sizeof(float));
+    }
+#undef DS4_PREFILL_ALLOC
+    if (DS4_GPU_ATTN_COMP_CACHE_F16) {
+        g->batch_q_half = ds4_gpu_tensor_alloc(pc * q_dim * sizeof(uint16_t));
+        ok = ok && g->batch_q_half != NULL;
+    }
+    g->prefill_seed_router_selected = ds4_gpu_tensor_alloc(
+            (uint64_t)DS4_N_LAYER * DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS *
+            DS4_N_EXPERT_USED * sizeof(int32_t));
+    ok = ok && g->prefill_seed_router_selected != NULL;
+    if (!ok) {
+        /* All-or-nothing: presence is checked through the first tier's
+         * batch_cur_hc slot, so a failed attempt must not leave the rest of
+         * the set behind. Ownership stays with this lane for the retry. */
+        metal_graph_free_prefill_workspace(g);
+        g->owns_prefill_workspace = true;
+        return false;
+    }
+    return metal_graph_prefill_workspace_present(g);
 }
 
 /* =========================================================================
@@ -18928,7 +19229,6 @@ static bool metal_graph_alloc_raw_cap(
     const uint64_t q_rank = layer->attn_q_a->dim[1];
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t low_dim = (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O;
-    const uint64_t group_dim = (uint64_t)DS4_N_HEAD_DIM * (DS4_N_HEAD / DS4_N_OUT_GROUP);
     const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
     const uint64_t routed_mid_dim = layer->ffn_gate_exps->dim[1];
     /* Distributed coordinators do not normally own the output head. The
@@ -19138,8 +19438,10 @@ static bool metal_graph_alloc_raw_cap(
     /* Class P per-layer decode scratch + routed-expert state —
      * replicated across every used tier. ffn_out is lazily allocated by
      * metal_graph_ensure_ffn_out (per-tier on first touch). */
+    const uint32_t comp_rows = (uint32_t)pc;
     for (int t = 0; t < DS4_MAX_GPUS; t++) {
         if (!used_tier[t]) continue;
+        g->used_tiers |= 1u << t;
         g->comp_kv_cur_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, comp_width_max * sizeof(float));
         g->comp_sc_cur_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, comp_width_max * sizeof(float));
         /* Decode-only scratch for the quad compressor projection: the indexer
@@ -19155,10 +19457,10 @@ static bool metal_graph_alloc_raw_cap(
         }
         g->indexer_q_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, indexer_q_dim * sizeof(float));
         g->indexer_weights_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)DS4_N_INDEXER_HEAD * sizeof(float));
-        g->indexer_scores_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)g->comp_cap * pc * sizeof(float));
-        g->comp_mask_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)g->comp_cap * pc * sizeof(float));
+        g->indexer_scores_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)g->comp_cap * comp_rows * sizeof(float));
+        g->comp_mask_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)g->comp_cap * comp_rows * sizeof(float));
         g->comp_selected_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t,
-                (uint64_t)(DS4_N_INDEXER_TOP_K ? DS4_N_INDEXER_TOP_K : 1u) * pc * sizeof(uint32_t));
+                (uint64_t)(DS4_N_INDEXER_TOP_K ? DS4_N_INDEXER_TOP_K : 1u) * comp_rows * sizeof(uint32_t));
         g->heads_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, q_dim * sizeof(float));
         g->attn_low_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, low_dim * sizeof(float));
         g->attn_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, (uint64_t)DS4_N_EMBD * sizeof(float));
@@ -19188,6 +19490,7 @@ static bool metal_graph_alloc_raw_cap(
         }
         g->after_ffn_hc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, hc_dim * sizeof(float));
     }
+    g->comp_rows = comp_rows;
     /* Class H — head_tier captured from placement[DS4_N_LAYER + 1]
      * (or 0 in single-tier / diagnostic paths). Output-head tensors and the
      * final logits buffer allocate on head_tier only; other tier slots stay
@@ -19287,6 +19590,7 @@ static bool metal_graph_alloc_raw_cap(
      * allocated by metal_graph_ensure_batch_ffn_out (per-tier on first touch)
      * and included in the CUDA scratch estimate because TP prefill can use it
      * as the combined routed+shared FFN buffer. */
+    bool prefill_ok = true;
     if (shared_prefill_workspace) {
         if (shared_prefill_workspace->prefill_cap < prefill_cap ||
             shared_prefill_workspace->emb_tier != g->emb_tier) {
@@ -19302,54 +19606,15 @@ static bool metal_graph_alloc_raw_cap(
                     g, shared_prefill_workspace);
         }
     } else {
-        g->prefill_tokens_by_tier[g->emb_tier] =
-            ds4_gpu_tensor_alloc_ptr_on(g->emb_tier, pc * sizeof(int32_t));
-        for (int t = 0; t < DS4_MAX_GPUS; t++) {
-            if (!used_tier[t]) continue;
-            g->batch_cur_hc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * hc_dim * sizeof(float));
-            g->batch_next_hc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * hc_dim * sizeof(float));
-            g->batch_flat_hc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * hc_dim * sizeof(float));
-            g->batch_hc_mix_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * mix_hc * sizeof(float));
-            g->batch_hc_split_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * mix_hc * sizeof(float));
-            g->batch_attn_cur_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_attn_norm_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_qr_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * q_rank * sizeof(float));
-            g->batch_qr_norm_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * q_rank * sizeof(float));
-            g->batch_q_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * q_dim * sizeof(float));
-            g->batch_kv_raw_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_HEAD_DIM * sizeof(float));
-            g->batch_kv_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_HEAD_DIM * sizeof(float));
-            g->batch_comp_kv_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * comp_width_max * sizeof(float));
-            g->batch_comp_sc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * comp_width_max * sizeof(float));
-            g->batch_indexer_q_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * indexer_q_dim * sizeof(float));
-            g->batch_indexer_weights_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_INDEXER_HEAD * sizeof(float));
-            g->batch_heads_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * q_dim * sizeof(float));
-            g->batch_attn_low_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * low_dim * sizeof(float));
-            g->batch_attn_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_group_tmp_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * group_dim * sizeof(float));
-            g->batch_low_tmp_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_LORA_O * sizeof(float));
-            g->batch_after_attn_hc_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * hc_dim * sizeof(float));
-            g->batch_ffn_cur_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_ffn_norm_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_shared_gate_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * shared_dim * sizeof(float));
-            g->batch_shared_up_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * shared_dim * sizeof(float));
-            g->batch_shared_mid_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * shared_dim * sizeof(float));
-            g->batch_shared_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-            g->batch_router_logits_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT * sizeof(float));
-            g->batch_router_probs_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT * sizeof(float));
-            g->batch_router_selected_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * sizeof(int));
-            g->batch_router_weights_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * sizeof(float));
-            g->batch_routed_gate_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-            g->batch_routed_up_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-            g->batch_routed_mid_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-            g->batch_routed_down_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float));
-            g->batch_routed_out_by_tier[t] = ds4_gpu_tensor_alloc_ptr_on(t, pc * DS4_N_EMBD * sizeof(float));
-        }
-        if (DS4_GPU_ATTN_COMP_CACHE_F16) {
-            g->batch_q_half = ds4_gpu_tensor_alloc(pc * q_dim * sizeof(uint16_t));
-        }
-        g->prefill_seed_router_selected = ds4_gpu_tensor_alloc(
-                (uint64_t)DS4_N_LAYER * DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS *
-                DS4_N_EXPERT_USED * sizeof(int32_t));
+        g->prefill_q_rank = (uint32_t)q_rank;
+        g->prefill_shared_dim = (uint32_t)shared_dim;
+        g->prefill_routed_mid_dim = (uint32_t)routed_mid_dim;
+        for (int t = 0; t < DS4_MAX_GPUS; t++)
+            if (used_tier[t]) g->prefill_used_tiers |= 1u << t;
+        /* The batch set is allocated here, before the weight arena and the
+         * streaming staging slab size themselves against the free VRAM: it is
+         * prefill scratch of the same session, not spare capacity. */
+        if (!metal_graph_alloc_prefill_workspace(g)) prefill_ok = false;
     }
 
     bool layer_cache_ok = true;
@@ -19409,24 +19674,40 @@ static bool metal_graph_alloc_raw_cap(
             g->routed_gate_by_tier[t] && g->routed_up_by_tier[t] && g->routed_mid_by_tier[t] &&
             g->routed_down_by_tier[t] && g->routed_out_by_tier[t] &&
             (!g->cuda_tp_decode || g->tp_peer_tmp_by_tier[t]) &&
-            g->after_ffn_hc_by_tier[t] &&
-            g->batch_cur_hc_by_tier[t] && g->batch_next_hc_by_tier[t] && g->batch_flat_hc_by_tier[t] &&
-            g->batch_hc_mix_by_tier[t] && g->batch_hc_split_by_tier[t] &&
-            g->batch_attn_cur_by_tier[t] && g->batch_attn_norm_by_tier[t] &&
-            g->batch_qr_by_tier[t] && g->batch_qr_norm_by_tier[t] && g->batch_q_by_tier[t] &&
-            g->batch_kv_raw_by_tier[t] && g->batch_kv_by_tier[t] &&
-            g->batch_comp_kv_by_tier[t] && g->batch_comp_sc_by_tier[t] &&
-            g->batch_indexer_q_by_tier[t] && g->batch_indexer_weights_by_tier[t] &&
-            g->batch_heads_by_tier[t] && g->batch_attn_low_by_tier[t] && g->batch_attn_out_by_tier[t] &&
-            g->batch_group_tmp_by_tier[t] && g->batch_low_tmp_by_tier[t] && g->batch_after_attn_hc_by_tier[t] &&
-            g->batch_ffn_cur_by_tier[t] && g->batch_ffn_norm_by_tier[t] &&
-            g->batch_shared_gate_by_tier[t] && g->batch_shared_up_by_tier[t] &&
-            g->batch_shared_mid_by_tier[t] && g->batch_shared_out_by_tier[t] &&
-            g->batch_router_logits_by_tier[t] && g->batch_router_probs_by_tier[t] &&
-            g->batch_router_selected_by_tier[t] && g->batch_router_weights_by_tier[t] &&
-            g->batch_routed_gate_by_tier[t] && g->batch_routed_up_by_tier[t] &&
-            g->batch_routed_mid_by_tier[t] && g->batch_routed_down_by_tier[t] &&
-            g->batch_routed_out_by_tier[t];
+            g->after_ffn_hc_by_tier[t];
+    }
+    /* The chunked-prefill set is validated where it is allocated: at creation
+     * for resident lanes, on the first batch prefill for streaming ones. */
+    bool batch_ok = true;
+    if (metal_graph_prefill_workspace_present(g)) {
+        batch_ok = metal_graph_prefill_tokens(g) != NULL;
+        for (int t = 0; batch_ok && t < DS4_MAX_GPUS; t++) {
+            if (!used_tier[t]) continue;
+            batch_ok =
+                g->batch_cur_hc_by_tier[t] && g->batch_next_hc_by_tier[t] &&
+                g->batch_flat_hc_by_tier[t] && g->batch_hc_mix_by_tier[t] &&
+                g->batch_hc_split_by_tier[t] &&
+                g->batch_attn_cur_by_tier[t] && g->batch_attn_norm_by_tier[t] &&
+                g->batch_qr_by_tier[t] && g->batch_qr_norm_by_tier[t] &&
+                g->batch_q_by_tier[t] &&
+                g->batch_kv_raw_by_tier[t] && g->batch_kv_by_tier[t] &&
+                g->batch_comp_kv_by_tier[t] && g->batch_comp_sc_by_tier[t] &&
+                g->batch_indexer_q_by_tier[t] && g->batch_indexer_weights_by_tier[t] &&
+                g->batch_heads_by_tier[t] && g->batch_attn_low_by_tier[t] &&
+                g->batch_attn_out_by_tier[t] &&
+                g->batch_group_tmp_by_tier[t] && g->batch_low_tmp_by_tier[t] &&
+                g->batch_after_attn_hc_by_tier[t] &&
+                g->batch_ffn_cur_by_tier[t] && g->batch_ffn_norm_by_tier[t] &&
+                g->batch_shared_gate_by_tier[t] && g->batch_shared_up_by_tier[t] &&
+                g->batch_shared_mid_by_tier[t] && g->batch_shared_out_by_tier[t] &&
+                g->batch_router_logits_by_tier[t] && g->batch_router_probs_by_tier[t] &&
+                g->batch_router_selected_by_tier[t] && g->batch_router_weights_by_tier[t] &&
+                g->batch_routed_gate_by_tier[t] && g->batch_routed_up_by_tier[t] &&
+                g->batch_routed_mid_by_tier[t] && g->batch_routed_down_by_tier[t] &&
+                g->batch_routed_out_by_tier[t] &&
+                (!DS4_GPU_ATTN_COMP_CACHE_F16 || g->batch_q_half != NULL);
+        }
+        batch_ok = batch_ok && g->prefill_seed_router_selected != NULL;
     }
     bool output_tp_ok = true;
     for (uint32_t i = 1; i < output_tp_ways; i++) {
@@ -19478,7 +19759,8 @@ static bool metal_graph_alloc_raw_cap(
             fprintf(stderr, "ds4:   %-24s %.2f MiB\n", "batch_q_half",
                     (double)ds4_gpu_tensor_bytes(g->batch_q_half) / 1048576.0);
     }
-    const bool ok = state_init_ok && layer_cache_ok && class_p_ok &&
+    const bool ok = state_init_ok && layer_cache_ok && class_p_ok && batch_ok &&
+                    prefill_ok &&
                     /* Class H — validate the head_tier slot
                      * (single-tier: head_tier == 0, byte-equivalent). */
                     metal_graph_output_pre(g) && metal_graph_output_weights(g) &&
@@ -19490,12 +19772,13 @@ static bool metal_graph_alloc_raw_cap(
                       g->mtp_input_hc && g->mtp_state_hc && g->mtp_next_hc &&
                       g->mtp_raw_cache)) &&
                     (!enable_spec_logits || g->spec_logits) &&
-                    /* Class E — validate the emb_tier slot. */
-                    metal_graph_prefill_tokens(g) &&
-                    g->cpu_router_norm &&
-                    (!DS4_GPU_ATTN_COMP_CACHE_F16 || g->batch_q_half) &&
-                    g->prefill_seed_router_selected;
+                    /* Class E — validate the emb_tier slot. The batch set
+                     * (q half, router seed) is validated with the rest of the
+                     * chunked-prefill scratch, which a streaming lane allocates
+                     * on its first batch prefill. */
+                    g->cpu_router_norm;
     if (!ok) metal_graph_free(g);
+    else metal_graph_publish_vram(g);
     return ok;
 }
 
@@ -34296,13 +34579,21 @@ static bool metal_graph_seed_host_expert_arena(
     const uint64_t fill = preload_bytes < budget ? preload_bytes : budget;
     const uint32_t slots_fill =
         ds4_ssd_cache_experts_for_byte_budget(fill, per_expert);
-    if (slots_fill == 0) return true;
+    if (slots_fill == 0) {
+        /* No preload budget: the pin stays empty for now, but runtime
+         * admission must still arm — decode misses are what fill it. */
+        ds4_gpu_host_arena_admission_arm();
+        return true;
+    }
     uint32_t per_layer = slots_fill / DS4_N_LAYER;
     if (per_layer == 0) per_layer = 1;
 
     const uint16_t (*hotlist)[2] = NULL;
     const uint32_t hotlist_count = engine_expert_hotlist(&hotlist);
-    if (!hotlist || hotlist_count == 0) return true;
+    if (!hotlist || hotlist_count == 0) {
+        ds4_gpu_host_arena_admission_arm();
+        return true;
+    }
 
     int32_t experts[DS4_MAX_LAYER][DS4_MAX_EXPERT];
     uint32_t counts[DS4_MAX_LAYER];
@@ -34402,16 +34693,8 @@ static bool metal_graph_seed_host_expert_arena(
         }
     }
     ds4_gpu_host_arena_stats_t arena;
+    ds4_gpu_host_arena_admission_arm();
     ds4_gpu_host_arena_stats(&arena);
-    /* Whatever the preload did not cover is filled from live reads. The decision
-     * looks at the pinned fill, not at the preload intent: the hotlist is
-     * finite (a few thousand experts), so asking for a preload as large as the
-     * arena still comes up short, and gating admission on the requested bytes
-     * left the rest of the pin empty while the SSD re-read experts that had
-     * room. A pin the preload did fill stays preload-only: recycling there
-     * would only churn the set the hotlist argued for. */
-    const int admit = arena.used_bytes < arena.capacity_bytes;
-    ds4_gpu_host_arena_set_admission(admit ? 2u : 0u);
     /* Report the pin and the fill, not the preload intent, and name the
      * hotlist ceiling: the budget floors to whole slots and the hotlist is
      * finite, so printing only what was seeded made a short fill look stalled. */
@@ -34424,7 +34707,7 @@ static bool metal_graph_seed_host_expert_arena(
             (double)arena.used_bytes / 1073741824.0,
             arena.experts, hotlist_count,
             now_sec() - t0,
-            admit ? "on" : "off");
+            arena.used_bytes < arena.capacity_bytes ? "on" : "off");
     return true;
 }
 
@@ -39278,6 +39561,7 @@ static bool metal_graph_prefill_chunked_range(
         float *chunk_logits = (progress || chunk_end == end) ? logits : NULL;
         const int prof_opened = ds4_profiler_token_begin_ex(
                 DS4_PREC_PREFILL_CHUNK, -1, (int)pos0, chunk);
+        g_graph_prefill_last_chunk = (chunk_end == end);
         bool ok = metal_graph_prefill_layer_major(g,
                                                   model,
                                                   weights,
@@ -39289,6 +39573,7 @@ static bool metal_graph_prefill_chunked_range(
                                                   imatrix,
                                                   display_progress,
                                                   display_progress_ud);
+        g_graph_prefill_last_chunk = 0;
         if (prof_opened) ds4_profiler_token_end(chunk);
         if (!ok) {
             if (ds4_gpu_synchronize() == 0) {
@@ -40735,7 +41020,8 @@ static int metal_graph_prompt_logits_test(
     /* diagnostic single-tier callsite; placement=NULL. */
     bool ok = metal_graph_alloc_raw_cap(&g, weights, &weights->layer[0],
                                         raw_cap, (uint32_t)ctx_size,
-                                        (uint32_t)n_test, false, NULL, false, NULL);
+                                        (uint32_t)n_test, false, NULL, false,
+                                        NULL);
     if (!ok) {
         metal_graph_free(&g);
         fprintf(stderr, "ds4: failed to initialize Metal graph prompt test runtime\n");
@@ -68833,16 +69119,54 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     getenv("DS4_CUDA_NO_DENSE_RESIDENT") == NULL) {
                     const int primary_dev = e->gpu_cfg.n_gpus >= 1
                         ? e->gpu_cfg.device_indices[0] : 0;
-                    if (!ds4_gpu_register_model_map_no_copy(e->model.map,
-                                                            e->model.size)) {
+                    /* The embedding and lm-head buckets home on the cache
+                     * tier: dense is the only movable block on the compute
+                     * tier, and prefill's whole-record staging table needs
+                     * the room they take to stay integral instead of
+                     * splitting gate/up from down across mapped host. */
+                    const ds4_tensor *const reloc[2] = {
+                        e->weights.token_embd, e->weights.output };
+                    const int cache_dev = e->gpu_cfg.n_gpus > 1
+                        ? e->gpu_cfg.device_indices[1] : primary_dev;
+                    /* Tier-0 kernels read the relocated embedding rows in
+                     * place from the cache tier, so a real cache tier only
+                     * serves this install when the peer matrix validated
+                     * the path at init (cudaDeviceCanAccessPeer plus the
+                     * round-trip probe). */
+                    const int cache_tier_real = cache_dev != primary_dev;
+                    const int reloc_served = !cache_tier_real ||
+                        ds4_gpu_dense_reloc_peer_ok();
+                    if (!reloc_served) {
+                        /* No validated peer path. Keep the dense install,
+                         * but shed both buckets: prefill's whole-record
+                         * staging table keeps its room on the compute
+                         * tier, the experts keep their slab room on the
+                         * cache tier, and the embedding/lm-head stream
+                         * from the mapped host view (a one-time ~1 GiB
+                         * in the legacy model-range cache). Putting them
+                         * on the compute tier instead squeezed chat's
+                         * prefill staging into a late q8 range OOM; the
+                         * resolved-out cache-tier copy leaves them
+                         * unservable (the lookups miss). */
+                        fprintf(stderr,
+                                "ds4: no validated peer path to the cache "
+                                "tier: dense weights stay resident, "
+                                "embedding/lm-head stream from the mapped "
+                                "host view\n");
+                    }
+                    if (!ds4_gpu_register_model_map_no_copy(
+                                            e->model.map, e->model.size)) {
                         fprintf(stderr, "ds4: dense resident install: model map "
                                 "registration failed\n");
                     } else {
                         ds4_tensor_range *dr = e->model.n_tensors
                             ? xmalloc((size_t)e->model.n_tensors * sizeof(*dr))
                             : NULL;
-                        int nd = 0;
-                        uint64_t dense_bytes = 0;
+                        ds4_tensor_range *rr = e->model.n_tensors
+                            ? xmalloc((size_t)e->model.n_tensors * sizeof(*rr))
+                            : NULL;
+                        int nd = 0, nr = 0, head_i = -1;
+                        uint64_t dense_bytes = 0, reloc_bytes = 0;
                         for (uint64_t ti = 0; ti < e->model.n_tensors; ti++) {
                             const ds4_tensor *t = &e->model.tensors[ti];
                             if (t->bytes == 0) continue;
@@ -68852,6 +69176,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                 engine_deepseek_routed_expert_tensor(e, t, entry, &eb)) {
                                 continue;   /* routed experts stream */
                             }
+                            if (cache_dev != primary_dev &&
+                                (t == reloc[0] || t == reloc[1])) {
+                                /* Without a validated peer path the whole
+                                 * relocation is undone at the placement
+                                 * step above: the buckets stay out of both
+                                 * installs and stream from the mapped host
+                                 * view (see the no-peer note). */
+                                if (!reloc_served) continue;
+                                if (t == reloc[1]) head_i = nr;
+                                rr[nr++] = (ds4_tensor_range){
+                                    t->abs_offset, t->bytes, cache_dev };
+                                reloc_bytes += t->bytes;
+                                continue;
+                            }
                             dr[nd++] = (ds4_tensor_range){
                                 t->abs_offset, t->bytes, primary_dev };
                             dense_bytes += t->bytes;
@@ -68860,6 +69198,62 @@ static int ds4_engine_open_internal(ds4_engine **out,
                             ? ds4_gpu_device_cache_tensors(primary_dev, dr, nd)
                             : 0;
                         free(dr);
+                        if (drc == 0 && nr) {
+                            if (ds4_gpu_device_cache_tensors(cache_dev, rr, nr) ||
+                                ds4_gpu_reloc_dense_register(rr, nr, head_i)) {
+                                /* Either the cache tier refused the room or
+                                 * the registry failed: fall back to the
+                                 * compute tier's own copy (or streaming for
+                                 * device-0 lookups) rather than a dangling
+                                 * placement. */
+                                /* rr targets the cache tier, and
+                                 * device_cache_tensors only serves ranges
+                                 * the call itself targets: hand it the
+                                 * recomputed device or it installs nothing
+                                 * and still reports success. */
+                                for (int k = 0; k < nr; k++)
+                                    rr[k].target_device = primary_dev;
+                                if (ds4_gpu_device_cache_tensors(primary_dev,
+                                                                 rr, nr)) {
+                                    fprintf(stderr,
+                                            "ds4: WARNING: embedding/lm-head "
+                                            "buckets (%.2f GiB) stream from "
+                                            "host memory (slower)\n",
+                                            (double)reloc_bytes
+                                                / 1073741824.0);
+                                }
+                            } else {
+                                dense_bytes -= reloc_bytes;
+                            }
+                        }
+                        free(rr);
+                        if (drc == 0 && !reloc_served && cache_tier_real) {
+                            /* The buckets are requested through the legacy
+                             * model-range map during the first prefill;
+                             * cache them here, before the expert pool at
+                             * startup sizes itself from free VRAM, or the
+                             * region consumes the room the arena needs and
+                             * the first turn burns it back in a release /
+                             * retry cascade (a 3.3 t/s prefill instead of
+                             * the resident-set speed). */
+                            const ds4_tensor *const wheel[2] = {
+                                e->weights.token_embd, e->weights.output };
+                            for (int i = 0; i < 2; i++) {
+                                if (!wheel[i] || wheel[i]->bytes == 0) continue;
+                                if (ds4_gpu_cache_model_range(e->model.map,
+                                                e->model.size,
+                                                wheel[i]->abs_offset,
+                                                wheel[i]->bytes,
+                                                "embd-head-bucket"))
+                                    continue;
+                                fprintf(stderr,
+                                        "ds4: %s bucket (%.0f MiB) stayed in "
+                                        "the mapped host view (no arena room; "
+                                        "streams per use)\n",
+                                        i == 0 ? "embedding" : "lm-head",
+                                        (double)wheel[i]->bytes / 1048576.0);
+                            }
+                        }
                         if (drc == 0) {
                             /* The dense set lives in the selective-cache slab,
                              * not the eagerly-cached model ranges the backend
@@ -69195,6 +69589,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
                             t, e->expert_pool_gpu_bytes[t],
                             e->expert_pool_gpu_set[t]);
                 }
+                /* Hand the ranked hotlist to the backend before the first
+                 * session exists. CUDA stashes it; the unified allocator opens
+                 * every tier's pool on the first prefill and fills it there.
+                 * Without this the hotlist would only arrive after prefill,
+                 * when the pool had already been sized. */
+                ds4_gpu_graph seed_graph;
+                memset(&seed_graph, 0, sizeof(seed_graph));
+                seed_graph.quality = e->quality;
+                seed_graph.ssd_streaming = e->ssd_streaming;
+                seed_graph.ssd_streaming_cold = e->ssd_streaming_cold;
+                seed_graph.streaming_preload_experts =
+                    e->ssd_streaming_preload_experts;
+                (void)metal_graph_seed_streaming_expert_cache_from_hotlist(
+                        &seed_graph, &e->model, &e->weights);
             }
             (void)metal_graph_seed_host_expert_arena(
                     &e->model, &e->weights,
@@ -70718,6 +71126,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             metal_graph_prefill_workspace_bytes(&s->graph);
         metal_graph_transfer_prefill_workspace(
                 &e->shared_prefill_workspace, &s->graph);
+        /* Followers alias these pointers for their whole lifetime, so this
+         * graph must never hand them back at a phase boundary. */
+        s->graph.prefill_workspace_shared_out = true;
         e->shared_prefill_workspace_ready = true;
         fprintf(stderr,
                 "ds4: shared session prefill workspace enabled: "

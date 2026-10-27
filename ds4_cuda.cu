@@ -190,13 +190,21 @@ typedef struct {
     uint64_t slot_selected_capacity;
     ds4_gpu_tensor slot_selected_tensor;
     int      aliased;   /* gate/up/down borrow the resident pool; never free */
-    /* Non-aliased tables live in one contiguous slab: gate|up|down. Three
-     * separate cudaMallocs fragment the remaining VRAM, so at 1024-token
-     * prefill the last 672 MiB down table fails even with >1.5 GiB free. */
-    int      slab_owned;
-    /* Fallback when the device slab does not fit: keep as much of gate/up in
-     * VRAM as fits and spill the rest to mapped host memory (zero-copy over
-     * PCIe). Slower, but keeps 1024-token prefill exact and quality-preserving. */
+    int      slab_owned; /* slab_base is a device allocation we must free */
+    /* Device tables are one record per expert: [gate|up|down] * slots. The
+     * three views below point into the same allocation, offset by the size of
+     * one tensor, and kernels address expert e as view + e * record_bytes.
+     * Whole-expert admission needs this: a slot can never hold half a record. */
+    void    *slab_base;
+    uint64_t slab_bytes;
+    uint64_t record_bytes;   /* gate + up + down; 0 = legacy per-tensor layout */
+    uint32_t slab_slots;
+    uint32_t stage_slots;    /* records used by the per-call table */
+    uint32_t seed_slots;     /* records reserved for decode demand seeding */
+    int      staging_logged; /* one line per run: how many records got VRAM */
+    /* Fallback when the record slab does not fit: the whole expert union moves
+     * to mapped host memory (zero-copy over PCIe). Slower, but keeps prefill
+     * exact and never leaves one expert split across two memories. */
     int      gate_host_mapped;
     void    *gate_host_raw;
     int      up_host_mapped;
@@ -206,6 +214,43 @@ typedef struct {
 } cuda_stream_selected_cache;
 
 static cuda_stream_selected_cache g_stream_selected_cache;
+
+/* Expert ids in per-call table order, refreshed by every begin_load. Demand
+ * seeding uses it to find the staging slot of the final token's experts. */
+static std::vector<int32_t> g_stream_table_ids;
+
+/* Demand seeding: the last prefill chunk's router names the first decode
+ * token's experts. While that chunk runs, each layer's final-token records are
+ * copied D2D from the staging table into a reserved part of the same slab.
+ * Entering decode, the slab is retagged as the pool and those slots are
+ * published as ordinary residents: no hotlist, no popularity, no SSD read. */
+static struct {
+    int       armed;          /* the running chunk is the prompt's last */
+    uint32_t  n_layer;
+    uint32_t  n_used;
+    uint32_t  count;          /* records reserved (may be truncated) */
+    int32_t  *seed_layer;     /* [count], -1 = empty */
+    int32_t  *seed_expert;
+    uint32_t  copied;
+} g_stream_seed;
+
+/* Staging slab handed to the decode pool at the phase boundary. Keeping it
+ * here is what makes the prefill->decode transition allocation-free. */
+static struct {
+    int       valid;
+    int       shared;   /* process-lifetime region: never freed by the pool */
+    void     *base;
+    uint64_t  bytes;
+    uint64_t  gate_bytes;
+    uint64_t  down_bytes;
+    uint64_t  record_bytes;
+    uint32_t  slots;
+    uint32_t  stage_slots;
+    int       zero_slot;   /* trailing record reserved for the CPU offload */
+    int32_t  *seed_layer;
+    int32_t  *seed_expert;
+    uint32_t  seed_count;
+} g_stream_handover;
 
 static void cuda_stream_selected_host_detach(int *mapped, void **raw);
 
@@ -256,6 +301,15 @@ static void cuda_stream_selected_cache_invalidate(void) {
 #define DS4_CUDA_EXPERT_POOL_MAX_SLOTS 4096u
 #define DS4_CUDA_EXPERT_POOL_MAX_LAYERS 128u
 
+/* Selections at most this size are decode-shaped: eight rows of the six
+ * routed experts, which is what a verify batch produces. They share the
+ * decode pool and keep it warm; treating them as prefill would drop the pool
+ * (phase 1) and rebuild a prefill-sized table, then flush that table again on
+ * the next single-token decode — thrashing exactly when speculative decoding
+ * interleaves batches with tokens. Whole-layer prefill staging is the one
+ * phase allowed to shed the compute tier's pool row instead. */
+#define CUDA_STREAM_DECODE_SIZED_SLOTS 48u
+
 /*
  * The pool spans every configured GPU. Slots 0..slots_cap-1 form one global
  * namespace; slot_base[t]/slot_cap[t] partition it by tier, and slot_tier[]
@@ -280,12 +334,19 @@ typedef struct {
     uint32_t slot_base[DS4_MAX_GPUS];   /* first global slot of tier t */
     uint32_t slot_cap[DS4_MAX_GPUS];
     uint32_t tier_used[DS4_MAX_GPUS];   /* slots of tier t already handed out */
+    /* One record allocation per tier: base + slot * record_bytes. The three
+     * views are staggered into it so the kernels keep their per-tensor base
+     * pointers, and gate_capacity/up_capacity/down_capacity all name the same
+     * byte region. A record is indivisible: it is admitted, copied and freed
+     * as a whole. */
+    void    *base[DS4_MAX_GPUS];
     char    *gate_ptr[DS4_MAX_GPUS];
     char    *up_ptr[DS4_MAX_GPUS];
     char    *down_ptr[DS4_MAX_GPUS];
     uint64_t gate_capacity[DS4_MAX_GPUS];
     uint64_t up_capacity[DS4_MAX_GPUS];
     uint64_t down_capacity[DS4_MAX_GPUS];
+    uint64_t record_bytes;
     int32_t *expert_to_slot;      /* [n_layer * n_total_expert], -1 absent */
     int32_t *slot_layer;          /* [slots_cap] */
     int32_t *slot_expert;         /* [slots_cap] */
@@ -325,11 +386,44 @@ static uint64_t g_expert_pool_drop_tokens;
 static uint64_t g_expert_pool_bytes_opt[DS4_MAX_GPUS];
 static int      g_expert_pool_bytes_opt_set[DS4_MAX_GPUS];
 
+/* Start-up hotlist. The engine hands the ranked expert list over before the
+ * first prefill; the unified allocator sizes every tier first, then fills the
+ * best tier with the hottest experts and spills the rest down the cascade.
+ * Nothing here is used at runtime: the pool's ordinary admission policy owns
+ * placement after the preload. */
+#define DS4_CUDA_HOTLIST_MAX 8192u
+typedef struct {
+    int32_t  layer;
+    int32_t  expert;
+    uint32_t priority;
+} cuda_hotlist_entry;
+static cuda_hotlist_entry g_hotlist[DS4_CUDA_HOTLIST_MAX];
+static uint32_t g_hotlist_count;
+
 static void cuda_expert_pool_publish_stats(void);
 static void cuda_expert_pool_log_batch(void);
+static int  cuda_expert_pool_preload_hotlist(void);
+static void cuda_prof_dump_at_exit(void);
+extern "C" void ds4_gpu_host_arena_admission_arm(void);
 
 static void cuda_expert_pool_release(void) {
     cuda_expert_pool *p = &g_expert_pool;
+    if (g_stream_handover.valid) {
+        (void)cudaSetDevice(0);
+        if (g_stream_handover.shared) {
+            /* The staging/pool region outlives every pool generation. */
+            free(g_stream_handover.seed_layer);
+            free(g_stream_handover.seed_expert);
+            g_stream_handover.seed_layer = NULL;
+            g_stream_handover.seed_expert = NULL;
+            g_stream_handover.seed_count = 0;
+        } else {
+            if (g_stream_handover.base) (void)cudaFree(g_stream_handover.base);
+            free(g_stream_handover.seed_layer);
+            free(g_stream_handover.seed_expert);
+            memset(&g_stream_handover, 0, sizeof(g_stream_handover));
+        }
+    }
     /* §9.1: report the Least-Stale hit rate while the pool is still live.
      * Printed at shutdown and whenever the pool self-disables under VRAM
      * pressure, which is exactly when the number is worth knowing. */
@@ -347,20 +441,26 @@ static void cuda_expert_pool_release(void) {
                 (unsigned long long)p->stat_idle_evictions,
                 (unsigned long long)p->stat_streak_blocked);
     }
+    /* DS4_PROF_DUMP=1: print the same device rows the TUI memory pane
+     * renders, plus the RAM tier's own counters. Diagnostic switch for the
+     * one release path — headless runs get the pane's math on stderr. */
+    if (p->valid && getenv("DS4_PROF_DUMP")) cuda_prof_dump_at_exit();
     /* If the selected cache borrowed these slabs (in-place expert fast path),
      * invalidate it before the memory goes away so the next load rebuilds
      * instead of reading freed pool slots. */
     if (p->valid) cuda_expert_pool_publish_stats();
     if (g_stream_selected_cache.aliased) cuda_stream_selected_cache_invalidate();
     for (int t = 0; t < DS4_MAX_GPUS; t++) {
-        if (!p->gate_ptr[t] && !p->up_ptr[t] && !p->down_ptr[t]) continue;
+        if (!p->base[t]) continue;
+        if (g_stream_handover.valid && g_stream_handover.shared &&
+            p->base[t] == g_stream_handover.base) {
+            continue;   /* shared slab, owned by the process */
+        }
         if (cudaSetDevice(p->device[t]) != cudaSuccess) {
             (void)cudaGetLastError();
             continue;
         }
-        if (p->gate_ptr[t]) (void)cudaFree(p->gate_ptr[t]);
-        if (p->up_ptr[t]) (void)cudaFree(p->up_ptr[t]);
-        if (p->down_ptr[t]) (void)cudaFree(p->down_ptr[t]);
+        (void)cudaFree(p->base[t]);
     }
     (void)cudaSetDevice(0);
     free(p->expert_to_slot);
@@ -380,6 +480,12 @@ static void cuda_expert_pool_release(void) {
         p->idle_tokens = idle;
     }
 }
+
+/* Leave this much room under the auto pool on the compute device for the
+ * per-call decode table: without it the pool claims VRAM down to the floor,
+ * and a table re-open after a release then falls to the split/host ladder,
+ * thrashing mapped-host staging on the decode loop. */
+#define DS4_CUDA_EXPERT_TABLE_RESERVE (128ull << 20)
 
 /* Number of decode tokens to wait before re-arming an auto pool that was
  * dropped for VRAM. Long enough that the lazy weight arena has settled, short
@@ -407,7 +513,7 @@ static uint64_t cuda_expert_pool_bytes(void) {
     const cuda_expert_pool *p = &g_expert_pool;
     uint64_t b = 0;
     for (int t = 0; t < DS4_MAX_GPUS; t++) {
-        b += p->gate_capacity[t] + p->up_capacity[t] + p->down_capacity[t];
+        if (p->base[t]) b += (uint64_t)p->slot_cap[t] * p->record_bytes;
     }
     return b;
 }
@@ -497,7 +603,7 @@ static void cuda_expert_pool_env_read_once(void) {
  * exception into a logged diagnostic (ds4_gpu_vram_headroom_check) instead
  * of an OOM three minutes later.
  */
-#define DS4_CUDA_VRAM_HEADROOM_MIB 100
+#define DS4_CUDA_VRAM_HEADROOM_MIB 128
 static uint64_t g_vram_headroom_bytes;
 static int      g_vram_headroom_read;
 static int      g_vram_floor_reported;   /* already logged one crossing */
@@ -584,38 +690,102 @@ static int cuda_expert_pool_tier_count(void) {
     return tiers;
 }
 
-/* Allocate this tier's slab, halving the requested slot count until it fits.
- * On success records the capacities and returns the granted slot count (0 on
- * failure). gate/up/down pointers are left set only on success. */
+/* Allocate this tier's record slab, halving the requested slot count until
+ * it fits. On success records the capacities and returns the granted slot
+ * count (0 on failure). The whole-expert unit is `record_bytes`; there is no
+ * tensor-split level that can leave gate or down in host memory. */
 static uint32_t cuda_expert_pool_alloc_tier(cuda_expert_pool *p, int t,
                                             uint32_t want,
                                             uint64_t gate_bytes,
                                             uint64_t down_bytes) {
+    /* The first tier takes the staging slab over instead of asking the
+     * allocator for the same bytes again. Its pointers do not move, so any
+     * per-phase graph capture that references them stays valid. */
+    if (t == 0 && g_stream_handover.valid &&
+        g_stream_handover.gate_bytes == gate_bytes &&
+        g_stream_handover.down_bytes == down_bytes &&
+        g_stream_handover.seed_count != 0) {
+        const uint64_t full_plane = (uint64_t)g_stream_handover.slots *
+                                    gate_bytes;
+        /* The slab's prefix is the prefill staging table, not pool data.
+         * Publish only the seed region as tier 0, so a pool slot index maps
+         * straight to its captured record and no allocator cursor can walk
+         * into bytes staging still owns. */
+        const uint64_t off = (uint64_t)g_stream_handover.stage_slots;
+        p->base[t] = g_stream_handover.base;
+        p->gate_ptr[t] = (char *)g_stream_handover.base + off * gate_bytes;
+        p->up_ptr[t] = (char *)g_stream_handover.base + full_plane +
+                       off * gate_bytes;
+        p->down_ptr[t] = (char *)g_stream_handover.base + 2u * full_plane +
+                         off * down_bytes;
+        p->gate_capacity[t] = (uint64_t)g_stream_handover.seed_count *
+                              gate_bytes;
+        p->up_capacity[t] = p->gate_capacity[t];
+        p->down_capacity[t] = (uint64_t)g_stream_handover.seed_count *
+                              down_bytes;
+        p->record_bytes = g_stream_handover.record_bytes;
+        return g_stream_handover.seed_count;
+    }
+    if (t == 0 && g_stream_handover.valid &&
+        g_stream_handover.seed_count == 0 &&
+        g_stream_handover.stage_slots > 1u &&
+        g_stream_handover.gate_bytes == gate_bytes &&
+        g_stream_handover.down_bytes == down_bytes) {
+        /* The startup region has no seed area: prefill fills all of it and
+         * decode re-admits into the same slots. A trailing zero record is
+         * scratch, not an expert. */
+        const uint32_t cap = g_stream_handover.stage_slots -
+                             (uint32_t)g_stream_handover.zero_slot;
+        const uint64_t full_plane = (uint64_t)g_stream_handover.slots *
+                                    gate_bytes;
+        p->base[t] = g_stream_handover.base;
+        p->gate_ptr[t] = (char *)p->base[t];
+        p->up_ptr[t] = (char *)p->base[t] + full_plane;
+        p->down_ptr[t] = (char *)p->base[t] + 2u * full_plane;
+        p->gate_capacity[t] = (uint64_t)cap * gate_bytes;
+        p->up_capacity[t] = p->gate_capacity[t];
+        p->down_capacity[t] = (uint64_t)cap * down_bytes;
+        p->record_bytes = g_stream_handover.record_bytes;
+        return cap;
+    }
+    if (t == 0 && g_stream_handover.valid && !g_stream_handover.shared) {
+        /* Drop any borrowed pointers before releasing the slab: the malloc
+         * fallback below must not inherit a stale base on failure. */
+        p->base[t] = NULL;
+        p->gate_ptr[t] = NULL;
+        p->up_ptr[t] = NULL;
+        p->down_ptr[t] = NULL;
+        p->gate_capacity[t] = 0;
+        p->up_capacity[t] = 0;
+        p->down_capacity[t] = 0;
+        p->record_bytes = 0;
+        (void)cudaSetDevice(0);
+        (void)cudaFree(g_stream_handover.base);
+        free(g_stream_handover.seed_layer);
+        free(g_stream_handover.seed_expert);
+        memset(&g_stream_handover, 0, sizeof(g_stream_handover));
+    }
+    if (gate_bytes > (UINT64_MAX - down_bytes) / 2u) return 0;
+    const uint64_t record = gate_bytes * 2u + down_bytes;
+    if (record == 0) return 0;
     for (uint32_t cap = want; cap >= 1u; cap /= 2u) {
-        uint64_t gate_slab = (uint64_t)cap * gate_bytes;
-        uint64_t down_slab = (uint64_t)cap * down_bytes;
-        void *g = NULL, *u = NULL, *d = NULL;
-        if (cudaMalloc(&g, (size_t)gate_slab) != cudaSuccess) {
+        if ((uint64_t)cap > UINT64_MAX / record) break;
+        const uint64_t bytes = (uint64_t)cap * record;
+        if (bytes > (uint64_t)SIZE_MAX) break;
+        const uint64_t plane = (uint64_t)cap * gate_bytes;
+        void *base = NULL;
+        if (cudaMalloc(&base, (size_t)bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             continue;
         }
-        if (cudaMalloc(&u, (size_t)gate_slab) != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(g);
-            continue;
-        }
-        if (cudaMalloc(&d, (size_t)down_slab) != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(g);
-            (void)cudaFree(u);
-            continue;
-        }
-        p->gate_ptr[t] = (char *)g;
-        p->up_ptr[t] = (char *)u;
-        p->down_ptr[t] = (char *)d;
-        p->gate_capacity[t] = gate_slab;
-        p->up_capacity[t] = gate_slab;
-        p->down_capacity[t] = down_slab;
+        p->base[t] = base;
+        p->gate_ptr[t] = (char *)base;
+        p->up_ptr[t] = (char *)base + plane;
+        p->down_ptr[t] = (char *)base + 2u * plane;
+        p->gate_capacity[t] = plane;
+        p->up_capacity[t] = plane;
+        p->down_capacity[t] = (uint64_t)cap * down_bytes;
+        p->record_bytes = record;
         return cap;
     }
     return 0;
@@ -624,7 +794,9 @@ static uint32_t cuda_expert_pool_alloc_tier(cuda_expert_pool *p, int t,
 static int cuda_expert_pool_ensure(uint32_t n_total_expert,
                                    uint64_t gate_bytes,
                                    uint64_t down_bytes,
-                                   int allow_alloc) {
+                                   int allow_alloc,
+                                   uint64_t primary_reserve,
+                                   int preload) {
     cuda_expert_pool *p = &g_expert_pool;
     if (p->valid) {
         return p->n_total_expert == n_total_expert &&
@@ -672,27 +844,17 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
     const uint64_t per_expert = gate_bytes * 2u + down_bytes;
     const uint32_t key_count = DS4_CUDA_EXPERT_POOL_MAX_LAYERS * n_total_expert;
     const int want_tiers = cuda_expert_pool_tier_count();
-    /* Count tiers that pass the peer check so an explicit budget or slot count
-     * is split across them instead of each tier claiming the whole request
-     * (which would multiply an N GB budget by the GPU count). */
-    /* The primary stays dense-only in streaming when another tier can host the
-     * pool: its VRAM is committed to the resident non-routed weights, so the
-     * GPU-side routed-expert pool lives only on the other tiers (the 3060 bank
-     * holds the hot routed set, and the host page cache serves the rest).
-     *
-     * Another tier can host the pool only with a validated peer path. On a
-     * no-P2P board (this box) the check below skips every other tier, so the
-     * primary's idle VRAM is the only place the pool can live; fall back to it
-     * rather than leaving the bank memory unusable. The allocation below keeps
-     * a prefill-sized slice of the primary free. DS4_CUDA_NO_POOL_PRIMARY opts
-     * out. */
-    int peer_tier_usable = 0;
-    for (int t = 1; t < want_tiers; t++) {
-        if (g_gpu_peer_ok[t][0]) { peer_tier_usable = 1; break; }
-    }
-    const int skip_primary = (g_ssd_streaming_mode && g_n_gpus > 1 &&
-                              (peer_tier_usable ||
-                               getenv("DS4_CUDA_NO_POOL_PRIMARY") != NULL));
+    /* Every tier gets a pool, the compute device included. The old policy
+     * starved the primary deliberately (dense weights, prefill staging); the
+     * measured result was that the best card never held routed experts at all,
+     * which is the opposite of the tier order the placement is supposed to
+     * follow. The primary's budget is instead charged for a prefill-sized
+     * staging slab, handed in as primary_reserve, so the first prefill still
+     * fits and no later phase has to evict the pool to make room.
+     * DS4_CUDA_NO_POOL_PRIMARY remains as a diagnostic opt-out. */
+    const int skip_primary =
+        g_ssd_streaming_mode && g_n_gpus > 1 &&
+        getenv("DS4_CUDA_NO_POOL_PRIMARY") != NULL;
     int n_usable = 0;
     for (int t = 0; t < want_tiers; t++) {
         if (skip_primary && t == 0) continue;
@@ -714,6 +876,27 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
             (void)cudaGetLastError();
             continue;
         }
+        /* Free VRAM this tier may spend, after the floor and (on the compute
+         * device) the prefill staging reservation. */
+        size_t f = 0, tot = 0;
+        uint64_t room_slots = (t == 0) ? 0 : UINT32_MAX;
+        if (cudaMemGetInfo(&f, &tot) == cudaSuccess) {
+            const uint64_t keep = (t == 0) ? primary_reserve : 0;
+            uint64_t room =
+                cuda_vram_room((uint64_t)f > keep ? (uint64_t)f - keep : 0);
+            /* The pool is a speed cache; the decode per-call table is the
+             * correctness scratch that must always fit. Leave it room so a
+             * table re-open after a release never drops to the split/host
+             * ladder (which thrashes mapped-host staging at decode). */
+            if (t == 0 && room > DS4_CUDA_EXPERT_TABLE_RESERVE) {
+                room -= DS4_CUDA_EXPERT_TABLE_RESERVE;
+            } else if (t == 0) {
+                room = 0;
+            }
+            room_slots = per_expert ? room / per_expert : 0;
+        } else {
+            (void)cudaGetLastError();
+        }
         uint32_t want;
         if (g_expert_pool_bytes_opt_set[t]) {
             /* --expert-pool-size names this tier: reserve exactly that much
@@ -727,23 +910,15 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
         } else if (g_expert_pool_cap > 0) {
             want = (uint32_t)g_expert_pool_cap / (uint32_t)n_usable;
             if (want == 0) want = 1;
+        } else if (t == 0) {
+            /* Auto on the compute device is precisely the room left after the
+             * staging slab, not auto_cap's cache-tier reserve. */
+            want = (uint32_t)(room_slots > UINT32_MAX ? UINT32_MAX : room_slots);
         } else {
             want = cuda_expert_pool_auto_cap(per_expert);
-            /* Falling back to the primary (no peer tier to host the pool):
-             * keep a prefill-sized slice free so the transient prefill
-             * activation buffers still fit. auto_cap's own reserve (<=768 MiB)
-             * is sized for a pure cache tier, not the compute device. */
-            if (t == 0 && !skip_primary) {
-                size_t f = 0, tot = 0;
-                if (cudaMemGetInfo(&f, &tot) == cudaSuccess) {
-                    const uint64_t keep = 1024ull << 20;
-                    const uint64_t room = f > keep ? (uint64_t)f - keep : 0;
-                    const uint64_t slots = per_expert ? room / per_expert : 0;
-                    if (slots < want) want = (uint32_t)slots;
-                } else {
-                    (void)cudaGetLastError();
-                }
-            }
+        }
+        if (t == 0 && want > room_slots) {
+            want = (uint32_t)(room_slots > UINT32_MAX ? UINT32_MAX : room_slots);
         }
         const uint32_t got =
             cuda_expert_pool_alloc_tier(p, t, want, gate_bytes, down_bytes);
@@ -811,9 +986,65 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
     p->slots_cap = total_cap;
     p->slots_used = 0;
     for (int t = 0; t < DS4_MAX_GPUS; t++) p->tier_used[t] = 0;
+    /* Publish the demand seeds as ordinary pool residents. They share the
+     * LRU with every later admission and carry no preranked flag: a seeded
+     * expert is resident, and that is the whole of its privilege. */
+    if (g_stream_handover.valid && g_stream_handover.seed_count != 0) {
+        uint32_t installed = 0;
+        uint32_t layers = 0;
+        for (uint32_t i = 0; i < g_stream_handover.seed_count; i++) {
+            const int32_t layer = g_stream_handover.seed_layer[i];
+            const int32_t expert = g_stream_handover.seed_expert[i];
+            const uint32_t slot = i;
+            if (layer < 0 || expert < 0 || slot >= total_cap ||
+                layer >= (int32_t)p->n_layer ||
+                expert >= (int32_t)n_total_expert) {
+                continue;
+            }
+            const size_t key = (size_t)layer * n_total_expert +
+                               (uint32_t)expert;
+            p->expert_to_slot[key] = (int32_t)slot;
+            p->slot_layer[slot] = layer;
+            p->slot_expert[slot] = expert;
+            p->slot_token[slot] = g_expert_pool_tokens;
+            p->slot_pass[slot] = p->pass;
+            installed++;
+            if ((uint32_t)layer + 1u > layers) layers = (uint32_t)layer + 1u;
+        }
+        /* Mark the whole seed region allocated: tier_used is the pool's
+         * high-water cursor, and a skipped capture must leave a hole rather
+         * than let admission overwrite a resident seed. */
+        p->tier_used[0] = g_stream_handover.seed_count;
+        p->slots_used = g_stream_handover.seed_count;
+        if (installed != 0) {
+            fprintf(stderr,
+                    "ds4: pool seeded from last chunk: %u experts, %u layers, "
+                    "%.2f GiB D2D, 0 SSD\n",
+                    installed, layers,
+                    (double)installed * g_stream_handover.record_bytes /
+                        1073741824.0);
+        }
+    }
+    if (g_stream_handover.valid) {
+        free(g_stream_handover.seed_layer);
+        free(g_stream_handover.seed_expert);
+        g_stream_handover.seed_layer = NULL;
+        g_stream_handover.seed_expert = NULL;
+        g_stream_handover.seed_count = 0;
+        /* A shared region stays the staging slab after the pool adopts it;
+         * clearing the record would make the next prefill allocate again. */
+        if (!g_stream_handover.shared) {
+            memset(&g_stream_handover, 0, sizeof(g_stream_handover));
+        }
+    }
     p->n_tiers = n_tiers;
     p->pass = 0;
     p->valid = 1;
+    /* Fill the free slots before the first prefill. The pool exists on every
+     * tier at this point, so the cascade starts with the best tier holding the
+     * hottest experts and the slower tiers holding the warm remainder; with
+     * no hotlist the same allocator just publishes empty slots. */
+    if (preload) (void)cuda_expert_pool_preload_hotlist();
 
     if (n_tiers > 1) {
         fprintf(stderr,
@@ -884,8 +1115,8 @@ static void cuda_expert_pool_publish_stats(void) {
         for (int t = 0; t < p->n_tiers && t < DS4_PROFILER_POOL_MAX_TIERS; t++) {
             st.tier_device[t] = p->device[t];
             st.tier_slots[t] = p->slot_cap[t];
-            st.tier_bytes[t] = p->gate_capacity[t] + p->up_capacity[t] +
-                               p->down_capacity[t];
+            st.tier_bytes[t] = p->base[t]
+                ? (uint64_t)p->slot_cap[t] * p->record_bytes : 0;
             st.bytes += st.tier_bytes[t];
         }
     }
@@ -1247,6 +1478,7 @@ static int cuda_pread_pool_run(cuda_pread_job *jobs, int n) {
     return 1;
 }
 
+static cudaStream_t g_stream_selected_upload_stream;
 static void cuda_stream_selected_cache_release(void) {
     const int tier = g_stream_selected_cache.logical_tier;
     if (tier >= 0 && tier < g_n_gpus) {
@@ -1255,27 +1487,26 @@ static void cuda_stream_selected_cache_release(void) {
     /* In the in-place fast path the weight pointers borrow the resident pool;
      * freeing them here would corrupt the pool. Only the slot-id buffer is
      * owned by the cache then. */
-    if (!g_stream_selected_cache.aliased) {
-        if (g_stream_selected_cache.slab_owned) {
-            /* One device base covers gate/up (down may be the host alias). */
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-        } else {
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-            if (!g_stream_selected_cache.up_host_mapped &&
-                g_stream_selected_cache.up_ptr) {
-                (void)cudaFree(g_stream_selected_cache.up_ptr);
-            }
-            if (!g_stream_selected_cache.down_host_mapped &&
-                g_stream_selected_cache.down_ptr) {
-                (void)cudaFree(g_stream_selected_cache.down_ptr);
-            }
+    if (g_stream_selected_cache.slab_owned &&
+        !g_stream_selected_cache.aliased &&
+        g_stream_selected_cache.slab_base) {
+        (void)cudaFree(g_stream_selected_cache.slab_base);
+    }
+    /* The degraded split layout keeps gate/up in two VRAM allocations with
+     * slab_base NULL and record_bytes 0; without this every release drops the
+     * pointers and leaks the planes for the session, which is what starves
+     * the decode pool: freeing them lets the first arming size against the
+     * recovered VRAM. The next prefill re-opens staging through the ladder
+     * (whole / split / host). Pending async copies must land first. */
+    if (!g_stream_selected_cache.aliased &&
+        !g_stream_selected_cache.gate_host_mapped &&
+        g_stream_selected_cache.record_bytes == 0 &&
+        g_stream_selected_cache.gate_ptr) {
+        if (g_stream_selected_upload_stream) {
+            (void)cudaStreamSynchronize(g_stream_selected_upload_stream);
         }
+        (void)cudaFree(g_stream_selected_cache.gate_ptr);
+        (void)cudaFree(g_stream_selected_cache.up_ptr);
     }
     cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
                                      &g_stream_selected_cache.gate_host_raw);
@@ -1415,13 +1646,28 @@ extern "C" void ds4_gpu_set_streaming_expert_type_name(const char *name) {
  * selective-cache slab holding the dense/non-routed set on the compute tier and
  * the startup hot-expert bank on a cache tier. Both are installed once and
  * computed in place, so every byte is genuinely resident. Without this push the
- * panel reads both tiers as empty and parks the slabs under "other". */
+ * panel reads both tiers as empty and cannot attribute the slabs. */
 typedef struct {
     uint64_t dense;    /* dense/non-routed slab bytes */
     uint32_t entries;  /* resident (layer, expert) slots */
     uint64_t expert;   /* routed-expert bank slab bytes */
 } cuda_prof_resident;
 static cuda_prof_resident g_prof_resident[DS4_MAX_GPUS];
+static ds4_gpu_graph_vram g_prof_graph_vram[DS4_MAX_GPUS];
+
+extern "C" void ds4_gpu_profiler_set_graph_vram(int tier,
+                                                const ds4_gpu_graph_vram *v) {
+    if (tier < 0 || tier >= DS4_MAX_GPUS) return;
+    if (!v) {
+        memset(&g_prof_graph_vram[tier], 0, sizeof(g_prof_graph_vram[tier]));
+        return;
+    }
+    g_prof_graph_vram[tier] = *v;
+}
+
+extern "C" void ds4_gpu_profiler_clear_graph_vram(void) {
+    memset(g_prof_graph_vram, 0, sizeof(g_prof_graph_vram));
+}
 
 extern "C" void ds4_gpu_profiler_set_device_resident(int device_id,
                                                      uint64_t dense_bytes,
@@ -1650,6 +1896,23 @@ struct cache_range_entry {
 };
 static std::vector<cache_range_entry> g_cache_ranges;
 
+/* Dense buckets homed off the compute tier (ds4.c dense install): the
+ * embedding table and the lm-head matrix live permanently on the cache tier,
+ * across the validated peer path. The compute tier keeps a lm-head copy that
+ * is ping-ponged per phase: freed while a prefill chunk streams (the staging
+ * table owns the room), recopied from its cache-tier home when decode
+ * resumes. Captured decode graphs bake these pointers, so both boundaries
+ * invalidate the decode graphs and the next capture re-resolves whatever the
+ * room now allows. The embedding needs no copy — kernels dereference its
+ * peer pointer directly (a 4 KiB row per token). */
+struct cuda_reloc_dense {
+    uint64_t offset;
+    uint64_t bytes;
+    int cache_dev;
+    void *dev0_ptr;   /* lm-head copy while decode owns the tier, else NULL */
+};
+static std::vector<cuda_reloc_dense> g_reloc_dense;
+
 struct cuda_model_range {
     const void *host_base;
     uint64_t offset;
@@ -1759,7 +2022,6 @@ static cudaEvent_t g_stream_selected_stage_event[8];
  * link was copying instead of how long the layer waited for its experts. */
 static cudaEvent_t g_stream_dma_event[2];
 static uint64_t g_stream_selected_stage_bytes;
-static cudaStream_t g_stream_selected_upload_stream;
 
 static int cuda_ok(cudaError_t err, const char *what);
 extern "C" void ds4_gpu_decode_graphs_invalidate(void);
@@ -1929,6 +2191,10 @@ static void *tt_scratch_ensure(uint64_t bytes, const char *what) {
     g_tt_scratch_device = device;
     return g_tt_scratch;
 }
+
+/* Startup/phase distribution of every VRAM class this backend owns. The
+ * sum plus free should equal the device total; a gap is driver context or an
+ * allocation that escaped its counter. */
 
 static inline uint64_t tt_align256_u64(uint64_t x) {
     return (x + 255ull) & ~255ull;
@@ -2689,6 +2955,24 @@ static const char *cuda_resolve_weight_ptr(const void *model_map,
         ds4_gpu_lookup_cache_strict(offset, bytes, cur_dev, &dev_ptr) &&
         dev_ptr) {
         return (const char *)dev_ptr;
+    }
+    /* Dense buckets homed on the cache tier (embedding/lm-head, ds4.c dense
+     * install): the requesting tier is device 0 and the home copy lives
+     * across the validated peer path — hand the peer pointer to the kernel
+     * rather than failing the placement. Gated to the registered ranges and
+     * skipped for the support map, so routed experts and GLM lookups (whose
+     * strict home-tier hits sit above) can never cross. */
+    if (logical_tier == 0 && !support_map) {
+        for (const cuda_reloc_dense &rd : g_reloc_dense) {
+            if (rd.offset != offset || rd.bytes != bytes) continue;
+            if (rd.dev0_ptr) return (const char *)rd.dev0_ptr;
+            void *home = NULL;
+            if (ds4_gpu_lookup_cache_strict(offset, bytes, rd.cache_dev,
+                                            &home) && home) {
+                return (const char *)home;
+            }
+            break;
+        }
     }
     /* Streaming keeps the non-routed (dense) weights in the legacy
      * model-range/FD/HMM maps instead of the per-device selective cache
@@ -3777,19 +4061,22 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
     /* Small chunks: the arena only needs to round the last chunk, and on a
      * 12 GiB card a 1792 MiB default wasted ~1.3 GiB of VRAM that could hold
-     * resident experts. The cost is a few more cudaMalloc calls. */
-    uint64_t mb = 256;
+     * resident experts. The cost is a few more cudaMalloc calls. The coarse
+     * 256 MiB granularity also cost the startup bucket warming ~460 MiB of
+     * dead tail on a machine whose whole prefill budget depends on that
+     * room, so round to 64 MiB. */
+    uint64_t mb = 64;
     const char *env = getenv("DS4_CUDA_WEIGHT_ARENA_CHUNK_MB");
     if (env && env[0]) {
         char *end = NULL;
         unsigned long long v = strtoull(env, &end, 10);
         if (end != env && v > 0) mb = (uint64_t)v;
     }
-    if (mb < 256) mb = 256;
+    if (mb < 16) mb = 16;
     if (mb > 8192) mb = 8192;
     uint64_t bytes = mb * 1048576ull;
     if (bytes < need) {
-        const uint64_t align = 256ull * 1048576ull;
+        const uint64_t align = mb * 1048576ull;
         bytes = (need + align - 1u) & ~(align - 1u);
     }
     return bytes;
@@ -3840,6 +4127,16 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
             if (chunk > room) chunk = room < min_chunk ? min_chunk : room;
         }
     }
+    /* An arena chunk smaller than the range overflows partway through the
+     * staged upload (the copy walks past the chunk end and the driver flags
+     * invalid argument mid-copy). A full-size arena is the only servable one:
+     * route the too-small clamp into the ordinary OOM path below, whose
+     * eviction (derived caches, then the expert pool) makes room for a real
+     * retry. */
+    if (chunk < aligned) {
+        err = cudaErrorMemoryAllocation;
+        goto arena_fail;
+    }
     for (;;) {
         err = cudaMalloc(&dev, (size_t)chunk);
         if (err == cudaSuccess) break;
@@ -3857,6 +4154,7 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
         chunk = smaller;
     }
     if (err != cudaSuccess) {
+    arena_fail:
         fprintf(stderr, "ds4: CUDA model arena alloc failed for %s (%.2f MiB chunk): %s\n",
                 what ? what : "weights",
                 (double)chunk / 1048576.0,
@@ -26933,12 +27231,24 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    down_expert_bytes;
     uint32_t    n_embd;
     uint32_t    n_ff_exp;
+    uint32_t    n_layer;
+    uint32_t    n_expert_used;
+    int         prefill_last;
 } ds4_gpu_stream_expert_table;
+
+/* One canonical table per layer, so the preload can read each expert's
+ * gate/up/down straight from the GGUF without the engine keeping a graph. */
+static ds4_gpu_stream_expert_table
+    g_hotlist_table[DS4_CUDA_EXPERT_POOL_MAX_LAYERS];
+static uint8_t g_hotlist_table_set[DS4_CUDA_EXPERT_POOL_MAX_LAYERS];
 
 /* Implemented by the engine (ds4.c): the device whose cache tier already
  * holds this expert, or -1. The prefill split planner prices residency with
  * it. This file does not include ds4_gpu.h, hence the local declaration. */
 extern "C" int ds4_gpu_expert_tier_owner(uint32_t layer, uint32_t expert);
+
+/* Open the one staging/pool region; defined with the cache exports. */
+static void cuda_expert_region_open(const ds4_gpu_stream_expert_table *table);
 
 /* Prepare the streamed selection for one launch; see its definition. */
 static int cuda_stream_selected_cache_begin_load(
@@ -30020,12 +30330,19 @@ static void cuda_host_arena_reclaim_claims(void) {
  * a resident expert; the victim is the least-used, so the set follows what the
  * session actually routes to. Returns 1 and sets *slot_out when claimed. */
 static int cuda_host_arena_reserve(uint32_t layer, uint32_t expert,
+                                   uint32_t n_total_expert,
                                    uint64_t gate_bytes, uint64_t down_bytes,
                                    uint32_t *slot_out) {
-    if (!g_host_arena.enabled || !g_host_arena.index) return 0;
+    if (!g_host_arena.enabled) return 0;
+    /* The index is normally built by the preload seed, but a preload that
+     * seeded zero experts (no --expert-arena-preload) leaves it NULL, and
+     * runtime admission — the "whatever the preload did not cover is filled
+     * from live reads" path — was structurally dead ever since. Build it on
+     * the first live fetch instead. */
+    if (!cuda_host_arena_index_ensure(n_total_expert)) return 0;
     if (g_host_arena.admit_threshold == UINT32_MAX) return 0;
     if (layer >= DS4_CUDA_EXPERT_POOL_MAX_LAYERS ||
-        expert >= g_host_arena.n_total_expert) {
+        expert >= n_total_expert) {
         return 0;
     }
     /* One size class only: the table's layout must match the arena's. */
@@ -30232,7 +30549,74 @@ extern "C" void ds4_gpu_host_arena_set_admission(uint32_t threshold) {
     g_host_arena.admit_threshold = threshold == 0 ? UINT32_MAX : threshold;
 }
 
+/* Arm runtime admission after the preload spread. Runs even when the spread
+ * seeded zero experts: with no --expert-arena-preload the early return used
+ * to skip this, the threshold stayed off and the whole RAM tier sat inert
+ * (0 experts, 0 admits) while decode streamed every miss from the SSD. */
+extern "C" void ds4_gpu_host_arena_admission_arm(void) {
+    extern void ds4_gpu_host_arena_stats(ds4_gpu_host_arena_stats_t *out);
+    ds4_gpu_host_arena_stats_t arena;
+    ds4_gpu_host_arena_stats(&arena);
+    /* Whatever the preload did not cover is filled from live reads. The
+     * decision looks at the pinned fill, not at the preload intent: the
+     * hotlist is finite (a few thousand experts), so asking for a preload as
+     * large as the arena still comes up short, and gating admission on the
+     * requested bytes left the rest of the pin empty while the SSD re-read
+     * experts that had room. A pin the preload did fill stays preload-only:
+     * recycling there would only churn the set the hotlist argued for. */
+    const int admit = arena.used_bytes < arena.capacity_bytes;
+    ds4_gpu_host_arena_set_admission(admit ? 2u : 0u);
+}
+
 /* Resident experts and their byte footprint, for the profiler's RAM tier. */
+extern "C" void ds4_gpu_host_arena_stats(ds4_gpu_host_arena_stats_t *out);
+
+static void cuda_prof_dump_at_exit(void) {
+    ds4_profiler_stats st;
+    ds4_gpu_profiler_stats(&st);
+    ds4_gpu_host_arena_stats_t ha;
+    ds4_gpu_host_arena_stats(&ha);
+    const double g = 1073741824.0;
+    fprintf(stderr,
+            "ds4: prof-dump arena: cap %.2f GiB used %.2f GiB experts %u "
+            "hits %llu misses %llu admits %llu evictions %llu "
+            "evicted_fetches %llu\n",
+            (double)ha.capacity_bytes / g, (double)ha.used_bytes / g,
+            ha.experts, (unsigned long long)ha.hits,
+            (unsigned long long)ha.misses,
+            (unsigned long long)ha.admissions,
+            (unsigned long long)ha.evictions,
+            (unsigned long long)ha.evicted_fetches);
+    for (int t = 0; t < st.n_devices; t++) {
+        const ds4_profiler_device *d = &st.dev[t];
+        fprintf(stderr,
+                "ds4: prof-dump dev%d: used %.2f GiB | dense %.2f | "
+                "expert pool row %.2f (%u experts, slot %.3f MiB) | "
+                "staging %.2f | graphs %.2f | scratch&temp %.2f "
+                "(pf %.0f dec %.0f sc %.0f tp %.0f tt %.0f mp %.0f) | "
+                "KV %.2f | context %.2f | desktop %.2f | free %.2f\n",
+                d->device_id, (double)d->vram_used_bytes / g,
+                (double)d->dense_bytes / g,
+                (double)(d->expert_bytes + d->staging_bytes) / g,
+                d->expert_count, (double)d->expert_size_bytes / 1048576.0,
+                (double)d->staging_bytes / g,
+                (double)d->graph_aux_bytes / g,
+                (double)(d->graph_prefill_bytes + d->graph_decode_bytes +
+                         d->scratch_bytes + d->temp_bytes +
+                         d->token_tile_bytes + d->mempool_bytes) / g,
+                (double)d->graph_prefill_bytes / 1048576.0,
+                (double)d->graph_decode_bytes / 1048576.0,
+                (double)d->scratch_bytes / 1048576.0,
+                (double)d->temp_bytes / 1048576.0,
+                (double)d->token_tile_bytes / 1048576.0,
+                (double)d->mempool_bytes / 1048576.0,
+                (double)(d->graph_kv_raw_bytes + d->graph_kv_comp_bytes +
+                         d->graph_kv_state_bytes) / g,
+                (double)d->context_bytes / g, (double)d->desktop_bytes / g,
+                (double)(d->vram_total_bytes - d->vram_used_bytes) / g);
+    }
+}
+
 extern "C" void ds4_gpu_host_arena_stats(ds4_gpu_host_arena_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -30317,40 +30701,179 @@ static int cuda_stream_selected_vram_fits(uint64_t bytes) {
     return bytes <= cuda_vram_room((uint64_t)free_b);
 }
 
-static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
-                                            uint64_t up_bytes,
-                                            uint64_t down_bytes) {
-    if (gate_bytes == 0 || up_bytes == 0 || down_bytes == 0) return 0;
-    if (gate_bytes > UINT64_MAX - up_bytes ||
-        gate_bytes + up_bytes > UINT64_MAX - down_bytes) {
-        return 0;
+/*
+ * Make the per-call table hold `slots` whole expert records. The device form
+ * is one allocation of [gate|up|down] records; the pure-host fallback is three
+ * mapped allocations, which keep the old per-tensor layout because zero-copy
+ * over PCIe is the only reason to be there at all. There is deliberately no
+ * level that puts one tensor in VRAM and another in host memory: an expert is
+ * the unit of admission.
+ */
+/* Compute-tier row state: prefill staging sheds it to fit whole records and
+ * the decode path re-arms it under the same auto rule that opened it. Tier 1
+ * is untouched: it is a pure expert cache whose residents keep serving hits
+ * over the peer copy. */
+static int      g_expert_pool_primary_dropped;
+static uint64_t g_expert_pool_primary_drop_tokens;
+
+/* Release only the compute tier's pool row. Whole records in VRAM are worth
+ * more than the row now that the pinned arena covers the hot set, so prefill
+ * staging sheds the row before degrading the record layout. The slot tables
+ * keep their layout: tier 0's range simply empties, tier 1's residents and
+ * every expert_to_slot entry pointing into it stay valid. */
+static void cuda_expert_pool_drop_primary(void) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid || !p->base[0]) return;
+    if (g_stream_handover.valid && g_stream_handover.shared &&
+        p->base[0] == g_stream_handover.base) {
+        /* Staging borrows this memory; freeing it would free the table the
+         * ensure call is trying to fit. Normally unreachable: the handover
+         * adoption path returns before the fresh allocation. */
+        return;
     }
-    if (g_stream_selected_cache.slab_owned &&
-        g_stream_selected_cache.gate_capacity >= gate_bytes &&
-        g_stream_selected_cache.up_capacity >= up_bytes &&
-        g_stream_selected_cache.down_capacity >= down_bytes) {
+    if (p->n_tiers < 2 || !p->base[1]) {
+        /* Nothing to keep, so the plain drop (cooldown/re-arm) is the whole
+         * story; an explicitly sized pool stays off per its own policy. */
+        cuda_expert_pool_drop();
+        return;
+    }
+    if (g_decode_graph_capturing) return;
+    (void)cudaDeviceSynchronize();
+    (void)cudaGetLastError();
+    ds4_gpu_decode_graphs_invalidate();
+    if (g_stream_selected_cache.aliased) cuda_stream_selected_cache_invalidate();
+    (void)cudaSetDevice(p->device[0]);
+    if (cudaFree(p->base[0]) != cudaSuccess) (void)cudaGetLastError();
+    p->base[0] = NULL;
+    p->gate_ptr[0] = p->up_ptr[0] = p->down_ptr[0] = NULL;
+    p->gate_capacity[0] = p->up_capacity[0] = p->down_capacity[0] = 0;
+    const uint32_t t0_cap = p->slot_base[1];
+    for (uint32_t s = 0; s < t0_cap; s++) {
+        if (p->slot_layer[s] < 0) continue;
+        p->expert_to_slot[(uint32_t)p->slot_layer[s] * p->n_total_expert +
+                          (uint32_t)p->slot_expert[s]] = -1;
+        p->slot_layer[s] = -1;
+        p->slot_expert[s] = -1;
+        p->slot_tier[s] = -1;
+        p->slots_used--;
+    }
+    p->tier_used[0] = 0;
+    g_expert_pool_primary_dropped = 1;
+    g_expert_pool_primary_drop_tokens = g_expert_pool_tokens;
+    fprintf(stderr,
+            "ds4: CUDA dropped the %.2f MiB compute-tier expert pool row for "
+            "whole-record prefill staging; the arena covers the hot set and "
+            "the row re-arms on decode\n",
+            (double)t0_cap * p->record_bytes / 1048576.0);
+}
+
+/* Re-arm the compute tier's row on the decode path, full layout or not at
+ * all: the slot partition must not move (tier 1's slots keep their global
+ * indices), so a partial re-open would admit past the allocation. */
+static void cuda_expert_pool_try_reopen_primary(void) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid || p->n_tiers < 2) {
+        g_expert_pool_primary_dropped = 0;
+        return;
+    }
+    if (p->base[0]) {
+        g_expert_pool_primary_dropped = 0;
+        return;
+    }
+    if (g_decode_graph_capturing ||
+        g_expert_pool_tokens <
+            g_expert_pool_primary_drop_tokens + DS4_EXPERT_POOL_REARM_TOKENS) {
+        return;
+    }
+    if (cudaSetDevice(p->device[0]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    size_t f = 0, tot = 0;
+    if (cudaMemGetInfo(&f, &tot) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const uint64_t room = cuda_vram_room((uint64_t)f);
+    const uint64_t need = (uint64_t)p->slot_cap[0] * p->record_bytes;
+    if (room <= DS4_CUDA_EXPERT_TABLE_RESERVE ||
+        room - DS4_CUDA_EXPERT_TABLE_RESERVE < need) {
+        return;
+    }
+    void *b = NULL;
+    if (cudaMalloc(&b, (size_t)need) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const uint64_t plane = (uint64_t)p->slot_cap[0] * p->gate_expert_bytes;
+    p->base[0] = b;
+    p->gate_ptr[0] = (char *)b;
+    p->up_ptr[0] = (char *)b + plane;
+    p->down_ptr[0] = (char *)b + 2u * plane;
+    p->gate_capacity[0] = plane;
+    p->up_capacity[0] = plane;
+    p->down_capacity[0] = (uint64_t)p->slot_cap[0] * p->down_expert_bytes;
+    p->tier_used[0] = 0;
+    g_expert_pool_primary_dropped = 0;
+    fprintf(stderr,
+            "ds4: CUDA re-opened the compute-tier expert pool row "
+            "(%u slots)\n", p->slot_cap[0]);
+}
+
+static int cuda_stream_selected_ensure_slab(uint32_t slots,
+                                            uint64_t gate_bytes,
+                                            uint64_t down_bytes) {
+    if (slots == 0 || gate_bytes == 0 || down_bytes == 0) return 0;
+    if (gate_bytes > (UINT64_MAX - down_bytes) / 2u) return 0;
+    const uint64_t record = gate_bytes * 2u + down_bytes;
+    if ((uint64_t)slots > UINT64_MAX / record) return 0;
+    const uint64_t total = (uint64_t)slots * record;
+
+    /* Reuse the degraded split table: gate/up are still owned, only the
+     * down plane is mapped host memory. Re-allocating it per layer would
+     * release the VRAM half and push the next layer fully to host. */
+    if (g_stream_selected_cache.slab_base == NULL &&
+        g_stream_selected_cache.record_bytes == 0 &&
+        g_stream_selected_cache.down_host_mapped &&
+        g_stream_selected_cache.gate_ptr &&
+        g_stream_selected_cache.up_ptr &&
+        g_stream_selected_cache.slab_slots >= slots &&
+        g_stream_selected_cache.gate_capacity >=
+            (uint64_t)slots * gate_bytes &&
+        g_stream_selected_cache.down_capacity >=
+            (uint64_t)slots * down_bytes) {
+        g_stream_selected_cache.gate_capacity =
+            g_stream_selected_cache.slab_slots * gate_bytes;
+        g_stream_selected_cache.up_capacity =
+            g_stream_selected_cache.slab_slots * gate_bytes;
+        g_stream_selected_cache.down_capacity =
+            g_stream_selected_cache.slab_slots * down_bytes;
         return 1;
     }
-    if (g_stream_selected_cache.gate_ptr) {
-        if (g_stream_selected_cache.slab_owned) {
-            /* One device base covers gate/up (down may be the host alias). */
-            if (!g_stream_selected_cache.gate_host_mapped) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-        } else {
-            if (!g_stream_selected_cache.gate_host_mapped &&
-                g_stream_selected_cache.gate_ptr) {
-                (void)cudaFree(g_stream_selected_cache.gate_ptr);
-            }
-            if (!g_stream_selected_cache.up_host_mapped &&
-                g_stream_selected_cache.up_ptr) {
-                (void)cudaFree(g_stream_selected_cache.up_ptr);
-            }
-            if (!g_stream_selected_cache.down_host_mapped &&
-                g_stream_selected_cache.down_ptr) {
-                (void)cudaFree(g_stream_selected_cache.down_ptr);
-            }
-        }
+    /* Reuse the bytes already owned: only the views can have moved (decode
+     * points them at the pool), so rebuild them instead of reallocating. */
+    if (g_stream_selected_cache.slab_base &&
+        g_stream_selected_cache.record_bytes == record &&
+        g_stream_selected_cache.slab_slots >= slots) {
+        char *base = (char *)g_stream_selected_cache.slab_base;
+        /* Views use the allocation's slot count, not this call's: a decode
+         * table reuses a prefill-sized slab and must not move its planes. */
+        const uint64_t plane = (uint64_t)g_stream_selected_cache.slab_slots *
+                               gate_bytes;
+        g_stream_selected_cache.gate_ptr = base;
+        g_stream_selected_cache.up_ptr = base + plane;
+        g_stream_selected_cache.down_ptr = base + 2u * plane;
+        g_stream_selected_cache.gate_capacity = plane;
+        g_stream_selected_cache.up_capacity = plane;
+        g_stream_selected_cache.down_capacity =
+            (uint64_t)g_stream_selected_cache.slab_slots * down_bytes;
+        g_stream_selected_cache.aliased = 0;
+        return 1;
+    }
+    if (g_stream_selected_cache.slab_base) {
+        (void)cudaFree(g_stream_selected_cache.slab_base);
+        g_stream_selected_cache.slab_base = NULL;
+        g_stream_selected_cache.slab_bytes = 0;
     }
     cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
                                      &g_stream_selected_cache.gate_host_raw);
@@ -30364,15 +30887,38 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
     g_stream_selected_cache.gate_capacity = 0;
     g_stream_selected_cache.up_capacity = 0;
     g_stream_selected_cache.down_capacity = 0;
-    g_stream_selected_cache.slab_owned = 0;
+    g_stream_selected_cache.record_bytes = 0;
+    g_stream_selected_cache.slab_slots = 0;
+    g_stream_selected_cache.staging_logged = 0;
 
-    const uint64_t total = gate_bytes + up_bytes + down_bytes;
     if (total > (uint64_t)SIZE_MAX) return 0;
+    /* One region for both phases: the startup slab is the prefill staging
+     * table and, between chunks, the decode slot pool. Prefill writes whole
+     * expert records into it; decode then admits into the same records. */
+    if (g_stream_handover.valid && g_stream_handover.shared &&
+        g_stream_handover.gate_bytes == gate_bytes &&
+        g_stream_handover.down_bytes == down_bytes &&
+        g_stream_handover.slots >= slots) {
+        char *base = (char *)g_stream_handover.base;
+        const uint64_t plane = (uint64_t)g_stream_handover.slots * gate_bytes;
+        g_stream_selected_cache.slab_base = base;
+        g_stream_selected_cache.slab_bytes = g_stream_handover.bytes;
+        g_stream_selected_cache.slab_slots = g_stream_handover.slots;
+        g_stream_selected_cache.record_bytes = g_stream_handover.record_bytes;
+        g_stream_selected_cache.gate_ptr = base;
+        g_stream_selected_cache.up_ptr = base + plane;
+        g_stream_selected_cache.down_ptr = base + 2u * plane;
+        g_stream_selected_cache.gate_capacity = plane;
+        g_stream_selected_cache.up_capacity = plane;
+        g_stream_selected_cache.down_capacity =
+            (uint64_t)g_stream_handover.slots * down_bytes;
+        g_stream_selected_cache.slab_owned = 0;
+        g_stream_selected_cache.aliased = 0;
+        return 1;
+    }
+    /* Without a shared region this is the pre-plan fallback: prefill owns a
+     * fresh staging slab and the pool opens after it is released. */
     void *base = NULL;
-    /* Prefill staging is an acceleration with mapped-host spill levels one
-     * branch below, so it is exactly the kind of allocation that must not
-     * spend the device floor: when the slab does not fit above it, take the
-     * spill level instead of the reserve. */
     cudaError_t err = cudaErrorMemoryAllocation;
     if (cuda_stream_selected_vram_fits(total)) {
         err = cudaMalloc(&base, (size_t)total);
@@ -30384,123 +30930,137 @@ static int cuda_stream_selected_ensure_slab(uint64_t gate_bytes,
             err = cudaMalloc(&base, (size_t)total);
         }
     }
-    if (err != cudaSuccess) {
-        /* Spill levels, most VRAM first:
-         *   1. gate+up in VRAM, down in mapped host;
-         *   2. gate in VRAM, up+down in mapped host;
-         *   3. gate+up+down in mapped host.
-         * The kernels read host tables zero-copy over PCIe. Slower, but keeps
-         * 1024-token prefill exact at larger contexts instead of failing. */
-        void *gbase = NULL;
-        void *gdev = NULL, *udev = NULL, *ddev = NULL;
-        if (cuda_stream_selected_vram_fits(gate_bytes + up_bytes) &&
-            cudaMalloc(&gbase, (size_t)(gate_bytes + up_bytes)) == cudaSuccess &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
-            g_stream_selected_cache.gate_ptr = (char *)gbase;
-            g_stream_selected_cache.up_ptr = (char *)gbase + gate_bytes;
-            g_stream_selected_cache.down_ptr = (char *)ddev;
-            g_stream_selected_cache.gate_capacity = gate_bytes;
-            g_stream_selected_cache.up_capacity = up_bytes;
-            g_stream_selected_cache.down_capacity = down_bytes;
-            g_stream_selected_cache.slab_owned = 1;
-            g_stream_selected_cache.down_host_mapped = 1;
-            fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate/up %.0f MiB in VRAM, "
-                    "down %.0f MiB in mapped host memory (slow path)\n",
-                    (double)(gate_bytes + up_bytes) / 1048576.0,
-                    (double)down_bytes / 1048576.0);
-            (void)cudaGetLastError();
-            return 1;
-        }
-        if (gbase) (void)cudaFree(gbase);
-        gbase = NULL;
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
-                                         &g_stream_selected_cache.down_host_raw);
+    /* §7.2, prefill phase: before degrading the record layout, shed the
+     * compute tier's pool row. The pinned arena covers the hot set, so the
+     * row is worth less than whole records; it re-arms on the decode path. */
+    if (err != cudaSuccess && slots > CUDA_STREAM_DECODE_SIZED_SLOTS &&
+        g_expert_pool.valid) {
+        cuda_expert_pool_drop_primary();
         (void)cudaGetLastError();
-
-        if (cuda_stream_selected_vram_fits(gate_bytes) &&
-            cudaMalloc(&gbase, (size_t)gate_bytes) == cudaSuccess &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.up_host_raw, &udev, up_bytes) &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
-            g_stream_selected_cache.gate_ptr = (char *)gbase;
-            g_stream_selected_cache.up_ptr = (char *)udev;
-            g_stream_selected_cache.down_ptr = (char *)ddev;
-            g_stream_selected_cache.gate_capacity = gate_bytes;
-            g_stream_selected_cache.up_capacity = up_bytes;
-            g_stream_selected_cache.down_capacity = down_bytes;
-            g_stream_selected_cache.slab_owned = 0;
-            g_stream_selected_cache.up_host_mapped = 1;
-            g_stream_selected_cache.down_host_mapped = 1;
-            fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate %.0f MiB in VRAM, "
-                    "up+down %.0f MiB in mapped host memory (slow path)\n",
-                    (double)gate_bytes / 1048576.0,
-                    (double)(up_bytes + down_bytes) / 1048576.0);
-            (void)cudaGetLastError();
-            return 1;
+        if (cuda_stream_selected_vram_fits(total)) {
+            err = cudaMalloc(&base, (size_t)total);
         }
-        if (gbase) (void)cudaFree(gbase);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.up_host_mapped,
-                                         &g_stream_selected_cache.up_host_raw);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
-                                         &g_stream_selected_cache.down_host_raw);
-        (void)cudaGetLastError();
+    }
+    if (err == cudaSuccess) {
+        /* One allocation, three planes. The expert is still the indivisible
+         * unit (a slot always owns all three of its tensor rows), while the
+         * kernels keep addressing each tensor with its own stride. */
+        const uint64_t gate_plane = (uint64_t)slots * gate_bytes;
+        g_stream_selected_cache.slab_base = base;
+        g_stream_selected_cache.slab_bytes = total;
+        g_stream_selected_cache.slab_slots = slots;
+        g_stream_selected_cache.record_bytes = record;
+        g_stream_selected_cache.gate_ptr = (char *)base;
+        g_stream_selected_cache.up_ptr = (char *)base + gate_plane;
+        g_stream_selected_cache.down_ptr = (char *)base + 2u * gate_plane;
+        g_stream_selected_cache.gate_capacity = gate_plane;
+        g_stream_selected_cache.up_capacity = gate_plane;
+        g_stream_selected_cache.down_capacity =
+            (uint64_t)slots * down_bytes;
+        g_stream_selected_cache.slab_owned = 1;
+        return 1;
+    }
+    (void)cudaGetLastError();
 
-        if (cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.gate_host_raw, &gdev, gate_bytes) &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.up_host_raw, &udev, up_bytes) &&
-            cuda_stream_selected_host_attach(
-                    &g_stream_selected_cache.down_host_raw, &ddev, down_bytes)) {
-            g_stream_selected_cache.gate_ptr = (char *)gdev;
-            g_stream_selected_cache.up_ptr = (char *)udev;
-            g_stream_selected_cache.down_ptr = (char *)ddev;
-            g_stream_selected_cache.gate_capacity = gate_bytes;
-            g_stream_selected_cache.up_capacity = up_bytes;
-            g_stream_selected_cache.down_capacity = down_bytes;
-            g_stream_selected_cache.slab_owned = 0;
-            g_stream_selected_cache.gate_host_mapped = 1;
-            g_stream_selected_cache.up_host_mapped = 1;
-            g_stream_selected_cache.down_host_mapped = 1;
-            fprintf(stderr,
-                    "ds4: CUDA prefill staging: gate/up/down %.0f MiB in mapped "
-                    "host memory (slowest path)\n",
-                    (double)total / 1048576.0);
+    /* Degraded staging fallback for a context that leaves less than one
+     * whole-record table: keep gate/up in VRAM for the same slots and map
+     * only the down plane. This is the pre-plan split layout, used only when
+     * the budget cannot own whole records; the decode pool cannot adopt it,
+     * so the transition falls back to the old release path. */
+    {
+        const uint64_t gate_plane = (uint64_t)slots * gate_bytes;
+        const uint64_t down_plane = (uint64_t)slots * down_bytes;
+        void *g = NULL, *u = NULL;
+        if (gate_plane <= (uint64_t)SIZE_MAX &&
+            cuda_stream_selected_vram_fits(gate_plane * 2u) &&
+            cudaMalloc(&g, (size_t)gate_plane) == cudaSuccess &&
+            cudaMalloc(&u, (size_t)gate_plane) == cudaSuccess) {
+            void *draw = NULL;
+            if (cuda_stream_selected_host_attach(
+                        &g_stream_selected_cache.down_host_raw, &draw,
+                        down_plane)) {
+                g_stream_selected_cache.gate_ptr = (char *)g;
+                g_stream_selected_cache.up_ptr = (char *)u;
+                g_stream_selected_cache.down_ptr = (char *)draw;
+                g_stream_selected_cache.gate_capacity = gate_plane;
+                g_stream_selected_cache.up_capacity = gate_plane;
+                g_stream_selected_cache.down_capacity = down_plane;
+                g_stream_selected_cache.record_bytes = 0;
+                g_stream_selected_cache.slab_slots = slots;
+                g_stream_selected_cache.slab_owned = 0;
+                g_stream_selected_cache.down_host_mapped = 1;
+                if (g_stream_selected_cache.staging_logged == 0) {
+                    g_stream_selected_cache.staging_logged = 1;
+                    fprintf(stderr,
+                            "ds4: CUDA prefill staging: gate/up %.0f MiB in "
+                            "VRAM, down %.0f MiB in mapped host (whole-record "
+                            "budget did not fit)\n",
+                            (double)gate_plane * 2.0 / 1048576.0,
+                            (double)down_plane / 1048576.0);
+                }
+                return 1;
+            }
+            if (u) (void)cudaFree(u);
+            if (g) (void)cudaFree(g);
+        } else {
+            if (u) (void)cudaFree(u);
+            if (g) (void)cudaFree(g);
             (void)cudaGetLastError();
-            return 1;
         }
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
-                                         &g_stream_selected_cache.gate_host_raw);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.up_host_mapped,
-                                         &g_stream_selected_cache.up_host_raw);
-        cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
-                                         &g_stream_selected_cache.down_host_raw);
+    }
 
+    /* Whole-expert fallback: every record runs from mapped host memory. */
+    void *gdev = NULL, *udev = NULL, *ddev = NULL;
+    if (cuda_stream_selected_host_attach(
+                &g_stream_selected_cache.gate_host_raw, &gdev,
+                (uint64_t)slots * gate_bytes) &&
+        cuda_stream_selected_host_attach(
+                &g_stream_selected_cache.up_host_raw, &udev,
+                (uint64_t)slots * gate_bytes) &&
+        cuda_stream_selected_host_attach(
+                &g_stream_selected_cache.down_host_raw, &ddev,
+                (uint64_t)slots * down_bytes)) {
+        g_stream_selected_cache.gate_ptr = (char *)gdev;
+        g_stream_selected_cache.up_ptr = (char *)udev;
+        g_stream_selected_cache.down_ptr = (char *)ddev;
+        g_stream_selected_cache.gate_capacity = (uint64_t)slots * gate_bytes;
+        g_stream_selected_cache.up_capacity = (uint64_t)slots * gate_bytes;
+        g_stream_selected_cache.down_capacity = (uint64_t)slots * down_bytes;
+        g_stream_selected_cache.slab_owned = 0;
+        g_stream_selected_cache.slab_slots = slots;
+        g_stream_selected_cache.gate_host_mapped = 1;
+        g_stream_selected_cache.up_host_mapped = 1;
+        g_stream_selected_cache.down_host_mapped = 1;
         size_t free_b = 0, total_b = 0;
         (void)cudaMemGetInfo(&free_b, &total_b);
         fprintf(stderr,
-                "ds4: CUDA prefill staging slab allocation failed for %.2f MiB "
-                "(gate %.2f + up %.2f + down %.2f; free %.2f GiB): %s\n",
-                (double)total / 1048576.0,
-                (double)gate_bytes / 1048576.0,
-                (double)up_bytes / 1048576.0,
-                (double)down_bytes / 1048576.0,
-                (double)free_b / 1073741824.0,
-                cudaGetErrorString(err));
+                "ds4: CUDA prefill staging: %.2f GiB of whole expert records "
+                "in mapped host memory (free %.2f GiB)\n",
+                (double)total / 1073741824.0,
+                (double)free_b / 1073741824.0);
         (void)cudaGetLastError();
-        return 0;
+        return 1;
     }
-    g_stream_selected_cache.gate_ptr = (char *)base;
-    g_stream_selected_cache.up_ptr = (char *)base + gate_bytes;
-    g_stream_selected_cache.down_ptr = (char *)base + gate_bytes + up_bytes;
-    g_stream_selected_cache.gate_capacity = gate_bytes;
-    g_stream_selected_cache.up_capacity = up_bytes;
-    g_stream_selected_cache.down_capacity = down_bytes;
-    g_stream_selected_cache.slab_owned = 1;
-    return 1;
+    cuda_stream_selected_host_detach(&g_stream_selected_cache.gate_host_mapped,
+                                     &g_stream_selected_cache.gate_host_raw);
+    cuda_stream_selected_host_detach(&g_stream_selected_cache.up_host_mapped,
+                                     &g_stream_selected_cache.up_host_raw);
+    cuda_stream_selected_host_detach(&g_stream_selected_cache.down_host_mapped,
+                                     &g_stream_selected_cache.down_host_raw);
+
+    size_t free_b = 0, total_b = 0;
+    (void)cudaMemGetInfo(&free_b, &total_b);
+    fprintf(stderr,
+            "ds4: CUDA prefill staging slab allocation failed for %.2f MiB "
+            "(gate %.2f + up %.2f + down %.2f; free %.2f GiB): %s\n",
+            (double)total / 1048576.0,
+            (double)gate_bytes / 1048576.0,
+            (double)gate_bytes / 1048576.0,
+            (double)down_bytes / 1048576.0,
+            (double)free_b / 1073741824.0,
+            cudaGetErrorString(err));
+    (void)cudaGetLastError();
+    return 0;
 }
 
 static int cuda_stream_selected_ensure_bytes(
@@ -30616,30 +31176,305 @@ static uint32_t cuda_expert_pool_slot_local(const cuda_expert_pool *p,
  * frees the big prefill table before decode needs its pool.
  */
 static int g_stream_phase;   /* 0 = none, 1 = prefill, 2 = decode */
-/* Selections at most this size are decode-shaped: eight rows of the six
- * routed experts, which is what a verify batch produces. They share the
- * decode pool and keep it warm; treating them as prefill would drop the pool
- * (phase 1) and rebuild a prefill-sized table, then flush that table again on
- * the next single-token decode — thrashing exactly when speculative decoding
- * interleaves batches with tokens. */
-#define CUDA_STREAM_DECODE_SIZED_SLOTS 48u
+
+/* Reserve the seed records and arm capture for the last chunk. The area is
+ * part of the staging slab from the first chunk, so a later seed copy never
+ * has to find space that staging is still using. */
+static void cuda_stream_seed_setup(const ds4_gpu_stream_expert_table *table,
+                                   uint32_t slot_count) {
+    if (g_expert_pool.valid) {
+        /* The pool owns the resident set across the phase boundary; a second
+         * seed copy would only reserve staging VRAM the prefill needs. */
+        g_stream_seed.armed = 0;
+        g_stream_seed.count = 0;
+        return;
+    }
+    if (slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS) {
+        g_stream_seed.armed = 0;
+        return;
+    }
+    if (table->layer == 0u) {
+        const uint32_t want = table->n_layer * table->n_expert_used;
+        if (want != g_stream_seed.count) {
+            free(g_stream_seed.seed_layer);
+            free(g_stream_seed.seed_expert);
+            g_stream_seed.seed_layer = (int32_t *)malloc((size_t)want *
+                                                         sizeof(int32_t));
+            g_stream_seed.seed_expert = (int32_t *)malloc((size_t)want *
+                                                          sizeof(int32_t));
+            g_stream_seed.count = (g_stream_seed.seed_layer &&
+                                   g_stream_seed.seed_expert) ? want : 0;
+        }
+        for (uint32_t i = 0; i < g_stream_seed.count; i++) {
+            g_stream_seed.seed_layer[i] = -1;
+            g_stream_seed.seed_expert[i] = -1;
+        }
+        g_stream_seed.n_layer = table->n_layer;
+        g_stream_seed.n_used = table->n_expert_used;
+        g_stream_seed.copied = 0;
+    }
+    g_stream_seed.armed = table->prefill_last &&
+        table->layer < g_stream_seed.n_layer &&
+        table->n_expert_used == g_stream_seed.n_used &&
+        g_stream_seed.count != 0;
+}
+
+/* Copy the final prefill token's six experts from their staging slots into the
+ * reserved seed records. Runs on the upload stream, behind the layer's own
+ * uploads, so the source is complete when the copy executes. */
+static void cuda_stream_seed_capture(const ds4_gpu_stream_expert_table *table,
+                                     const int32_t *selected_ids,
+                                     uint32_t slot_count) {
+    cuda_stream_selected_cache *c = &g_stream_selected_cache;
+    if (!g_stream_seed.armed || c->seed_slots == 0 || !c->slab_base ||
+        table->n_expert_used == 0 ||
+        slot_count < table->n_expert_used ||
+        g_stream_table_ids.size() > UINT32_MAX) {
+        return;
+    }
+    const uint32_t base = slot_count - table->n_expert_used;
+    for (uint32_t j = 0; j < table->n_expert_used; j++) {
+        const int32_t expert = selected_ids[base + j];
+        int32_t tslot = -1;
+        for (size_t t = 0; t < g_stream_table_ids.size(); t++) {
+            if (g_stream_table_ids[t] == expert) { tslot = (int32_t)t; break; }
+        }
+        if (tslot < 0) continue;
+        const uint32_t dst_index = table->layer * table->n_expert_used + j;
+        if (dst_index >= g_stream_seed.count || dst_index >= c->seed_slots) {
+            continue;
+        }
+        const uint32_t dst = c->stage_slots + dst_index;
+        if (dst >= c->slab_slots) continue;
+        const uint64_t g = table->gate_expert_bytes;
+        const uint64_t d = table->down_expert_bytes;
+        const uint64_t src_off = (uint64_t)tslot * g;
+        const uint64_t dst_off = (uint64_t)dst * g;
+        if (cudaMemcpyAsync(c->gate_ptr + dst_off,
+                            c->gate_ptr + src_off, (size_t)g,
+                            cudaMemcpyDeviceToDevice,
+                            g_stream_selected_upload_stream) != cudaSuccess ||
+            cudaMemcpyAsync(c->up_ptr + dst_off,
+                            c->up_ptr + src_off, (size_t)g,
+                            cudaMemcpyDeviceToDevice,
+                            g_stream_selected_upload_stream) != cudaSuccess ||
+            cudaMemcpyAsync(c->down_ptr + (uint64_t)dst * d,
+                            c->down_ptr + (uint64_t)tslot * d, (size_t)d,
+                            cudaMemcpyDeviceToDevice,
+                            g_stream_selected_upload_stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        g_stream_seed.seed_layer[dst_index] = (int32_t)table->layer;
+        g_stream_seed.seed_expert[dst_index] = expert;
+        g_stream_seed.copied++;
+    }
+}
+
+/* Prefill wrote expert records over every pool slot, so the old (layer,
+ * expert) -> slot map no longer describes what the bytes hold. Keep the
+ * region, clear the map, and let decode admit into the same slots. */
+static void cuda_expert_pool_clear_residents(void) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid) return;
+    const uint32_t keys =
+        DS4_CUDA_EXPERT_POOL_MAX_LAYERS * p->n_total_expert;
+    for (uint32_t i = 0; i < keys; i++) p->expert_to_slot[i] = -1;
+    for (uint32_t s = 0; s < p->slots_cap; s++) {
+        p->slot_layer[s] = -1;
+        p->slot_expert[s] = -1;
+        p->slot_token[s] = 0;
+        p->slot_pass[s] = 0;
+        p->slot_uses[s] = 0;
+    }
+    p->slots_used = 0;
+    for (int t = 0; t < DS4_MAX_GPUS; t++) p->tier_used[t] = 0;
+}
+
+/* Retag the prefill staging slab as the decode pool. Nothing is freed,
+ * reallocated, re-read or zeroed; the pool adopts the same base pointer and
+ * the captured seed records become ordinary residents. */
+static void cuda_stream_selected_cache_handover(void) {
+    cuda_stream_selected_cache *c = &g_stream_selected_cache;
+    if (g_stream_handover.valid && g_stream_handover.shared) {
+        /* The region is the pool; only the staging views are phase-owned. */
+        if (g_expert_pool.valid) cuda_expert_pool_clear_residents();
+        cuda_stream_selected_cache_release();
+        free(g_stream_seed.seed_layer);
+        free(g_stream_seed.seed_expert);
+        memset(&g_stream_seed, 0, sizeof(g_stream_seed));
+        return;
+    }
+    if (g_expert_pool.valid) {
+        /* Same region, new phase: the bytes now describe the last prefill
+         * chunk, not the pool map, so drop the map and reuse the slots. */
+        cuda_expert_pool_clear_residents();
+        cuda_stream_selected_cache_release();
+        free(g_stream_seed.seed_layer);
+        free(g_stream_seed.seed_expert);
+        memset(&g_stream_seed, 0, sizeof(g_stream_seed));
+        return;
+    }
+    if (!c->valid || !c->slab_base || c->aliased || c->record_bytes == 0 ||
+        c->slab_slots == 0) {
+        cuda_stream_selected_cache_release();
+        return;
+    }
+    if (g_stream_handover.valid) {
+        (void)cudaSetDevice(0);
+        (void)cudaFree(g_stream_handover.base);
+        free(g_stream_handover.seed_layer);
+        free(g_stream_handover.seed_expert);
+    }
+    /* The seed copies were enqueued after the last layer's uploads, so the
+     * compute wait for that layer does not cover them. Land them before the
+     * pool publishes the slots as residents. */
+    if (g_stream_seed.copied != 0 && g_stream_selected_upload_stream) {
+        (void)cudaStreamSynchronize(g_stream_selected_upload_stream);
+    }
+    g_stream_handover.valid = 1;
+    g_stream_handover.base = c->slab_base;
+    g_stream_handover.bytes = c->slab_bytes;
+    g_stream_handover.gate_bytes = c->gate_expert_bytes;
+    g_stream_handover.down_bytes = c->down_expert_bytes;
+    g_stream_handover.record_bytes =
+        c->gate_expert_bytes * 2u + c->down_expert_bytes;
+    g_stream_handover.slots = c->slab_slots;
+    g_stream_handover.stage_slots = c->stage_slots;
+    g_stream_handover.zero_slot = 1;
+    g_stream_handover.seed_layer = g_stream_seed.seed_layer;
+    g_stream_handover.seed_expert = g_stream_seed.seed_expert;
+    g_stream_handover.seed_count = g_stream_seed.count;
+    g_stream_seed.seed_layer = NULL;
+    g_stream_seed.seed_expert = NULL;
+    g_stream_seed.count = 0;
+    g_stream_seed.copied = 0;
+    g_stream_seed.armed = 0;
+
+    /* Detach the bytes before invalidating the rest of the cache. */
+    c->slab_base = NULL;
+    c->slab_owned = 0;
+    cuda_stream_selected_cache_release();
+    if (getenv("DS4_CUDA_PHASE_TRACE")) {
+        fprintf(stderr,
+                "ds4: phase -> decode (staging slab retagged as pool: %u slots)\n",
+                g_stream_handover.slots);
+    }
+}
+
+extern "C" int ds4_gpu_dense_reloc_peer_ok(void) {
+    /* Tier-0 kernels dereference the cache tier's copy of the embedding in
+     * place, so the relocation is only servable when the peer matrix
+     * validated 0 -> 1 at init (cudaDeviceCanAccessPeer plus the round-trip
+     * probe). Called before any relocation install so a no-P2P machine
+     * keeps the buckets in the mapped host view instead of half-placing
+     * them. */
+    return g_n_gpus >= 2 && g_gpu_peer_ok[0][1];
+}
+
+extern "C" int ds4_gpu_reloc_dense_register(const ds4_tensor_range *rr,
+                                            int nr, int head_i) {
+    if (nr <= 0) return 0;
+    if (g_n_gpus < 2 || head_i < 0 || head_i >= nr) return -1;
+    /* Tier-0 kernels read the embedding rows straight from the cache tier's
+     * home copy (only the lm head gets a compute-tier copy). Without a
+     * validated peer path from tier 0 to the cache tier that dereference is
+     * an illegal memory access, so refuse the placement as a unit and let
+     * ds4.c fall back to keeping both buckets on the compute tier rather
+     * than leaving the cache tier holding rows nothing can read. */
+    if (!g_gpu_peer_ok[0][1]) return -1;
+    g_reloc_dense.clear();
+    for (int i = 0; i < nr; i++) {
+        cuda_reloc_dense rd = { rr[i].source_offset, rr[i].bytes,
+                                g_gpu[1].device_id, NULL };
+        g_reloc_dense.push_back(rd);
+    }
+    /* The lm-head copy starts populated so the first decode capture — which
+     * can precede any phase transition ('hi' prompts) — bakes a resident
+     * pointer. */
+    cuda_reloc_dense &head = g_reloc_dense[head_i];
+    void *home = NULL;
+    if (!ds4_gpu_lookup_cache_strict(head.offset, head.bytes,
+                                     head.cache_dev, &home) || !home) {
+        g_reloc_dense.clear();
+        return -1;
+    }
+    if (cudaSetDevice(g_gpu[0].device_id) != cudaSuccess ||
+        cudaMalloc(&head.dev0_ptr, head.bytes) != cudaSuccess ||
+        !head.dev0_ptr) {
+        head.dev0_ptr = NULL;
+        g_reloc_dense.clear();
+        return -1;
+    }
+    if (cudaMemcpyPeerAsync(head.dev0_ptr, g_gpu[0].device_id, home,
+                            head.cache_dev, head.bytes, 0) != cudaSuccess) {
+        g_reloc_dense.clear();
+        return -1;
+    }
+    cudaDeviceSynchronize();
+    return 0;
+}
+
+/* Shed the compute tier's lm-head copy before prefill streams: captured
+ * decode graphs are retired first so no replay can dereference the room
+ * while it is handed to the staging table. */
+static void cuda_reloc_dense_drop(void) {
+    for (cuda_reloc_dense &rd : g_reloc_dense) {
+        if (!rd.dev0_ptr) continue;
+        ds4_gpu_decode_graphs_invalidate();
+        cudaDeviceSynchronize();
+        cudaFree(rd.dev0_ptr);
+        rd.dev0_ptr = NULL;
+    }
+}
+
+/* Bring the compute tier's lm-head copy back for decode. Realloc may land at
+ * a different address after the prefill free, so the graphs are invalidated
+ * again and the next capture bakes the fresh resident pointer. */
+static void cuda_reloc_dense_recopy(void) {
+    for (cuda_reloc_dense &rd : g_reloc_dense) {
+        if (rd.dev0_ptr) continue;
+        void *home = NULL;
+        if (!ds4_gpu_lookup_cache_strict(rd.offset, rd.bytes,
+                                         rd.cache_dev, &home) || !home) {
+            continue;
+        }
+        if (cudaSetDevice(g_gpu[0].device_id) != cudaSuccess ||
+            cudaMalloc(&rd.dev0_ptr, rd.bytes) != cudaSuccess ||
+            !rd.dev0_ptr) {
+            rd.dev0_ptr = NULL;
+            continue;
+        }
+        if (cudaMemcpyPeerAsync(rd.dev0_ptr, g_gpu[0].device_id, home,
+                                rd.cache_dev, rd.bytes, 0) != cudaSuccess) {
+            cudaFree(rd.dev0_ptr);
+            rd.dev0_ptr = NULL;
+            continue;
+        }
+        cudaDeviceSynchronize();
+        ds4_gpu_decode_graphs_invalidate();
+    }
+}
 
 static void cuda_stream_phase_enter(int phase) {
     if (phase == g_stream_phase) return;
     if (phase == 1) {
-        /* Prefill: the decode-only resident pool is dead weight here. */
-        if (g_expert_pool.valid) cuda_expert_pool_drop();
+        /* The pool is allocated and preloaded once, before the first prefill,
+         * and then survives every phase boundary. Prefill's staging slab is a
+         * separate allocation sized around it, so the hot set stays resident
+         * across prompts instead of being rebuilt on each decode. */
         if (getenv("DS4_CUDA_PHASE_TRACE")) {
-            fprintf(stderr, "ds4: phase -> prefill (decode pool flushed)\n");
+            fprintf(stderr,
+                    "ds4: phase -> prefill (pool %u slots kept)\n",
+                    g_expert_pool.valid ? g_expert_pool.slots_cap : 0u);
         }
+        cuda_reloc_dense_drop();
     } else if (phase == 2 && g_stream_phase == 1) {
-        /* Decode after prefill: the prefill table can be as large as the
-         * whole expert set; release it so the decode pool can claim that
-         * VRAM. It is rebuilt tiny (six experts) on the first decode load. */
-        cuda_stream_selected_cache_release();
-        if (getenv("DS4_CUDA_PHASE_TRACE")) {
-            fprintf(stderr, "ds4: phase -> decode (prefill table flushed)\n");
-        }
+        /* The prefill staging slab has no second life: the pool already owns
+         * the hot set, so release the scratch instead of retagging it. The
+         * fallback handover remains for runs where no pool was allocated. */
+        cuda_stream_selected_cache_handover();
+        cuda_reloc_dense_recopy();
     }
     g_stream_phase = phase;
 }
@@ -30828,7 +31663,10 @@ static int cuda_stream_selected_cache_begin_load(
         slot_count == 0) {
         return 0;
     }
-    cuda_stream_phase_enter(slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS ? 2 : 1);
+    const int decode_sized = slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS;
+    cuda_stream_phase_enter(decode_sized ? 2 : 1);
+    cuda_expert_region_open(table);
+    cuda_stream_seed_setup(table, slot_count);
     /* Release any claim a previous layer left behind uncommitted (an aborted
      * load) before this layer hands out slots; a slot mid-fill must never look
      * free to a new claim. The epoch marks the slots this load reads, so the
@@ -30925,7 +31763,8 @@ static int cuda_stream_selected_cache_begin_load(
             fprintf(stderr,
                     "ds4: MEMDIAG calls=%llu free=%.1fMiB tmp=%.1fMiB tt=%.1fMiB "
                     "ranges=%.1f derived=%.1f q8f16=%.1f q8f32=%.1f "
-                    "ctxscratch=%.1f arenas=%.1f mempool=%.1f tensors=%.1f\n",
+                    "ctxscratch=%.1f arenas=%.1f mempool=%.1f tensors=%.1f "
+                    "gpre=%.1f gdec=%.1f gkv=%.1f\n",
                     (unsigned long long)s_diag_calls,
                     (double)fb / 1048576.0,
                     (double)g_cuda_tmp_bytes / 1048576.0,
@@ -30937,7 +31776,10 @@ static int cuda_stream_selected_cache_begin_load(
                     g_n_gpus > 0 ? (double)g_gpu[0].scratch_bytes / 1048576.0 : 0.0,
                     (double)arena_bytes / 1048576.0,
                     (double)pool_reserved / 1048576.0,
-                    (double)tensor_bytes / 1048576.0);
+                    (double)tensor_bytes / 1048576.0,
+                    (double)g_prof_graph_vram[0].prefill_workspace_bytes / 1048576.0,
+                    (double)g_prof_graph_vram[0].decode_workspace_bytes / 1048576.0,
+                    (double)g_prof_graph_vram[0].kv_raw_bytes / 1048576.0);
         }
     }
 
@@ -30959,12 +31801,17 @@ static int cuda_stream_selected_cache_begin_load(
          * logging would drown the run in noise at 6 experts x 78 layers. */
         if ((g_expert_pool_tokens & 4095u) == 0u) cuda_expert_pool_log_batch();
     }
+    /* Re-arm the compute tier's row the prefill staging shed: a valid pool
+     * short-circuits the ensure below, so the row would never rebuild on its
+     * own. */
+    if (allow_pool && slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS)
+        cuda_expert_pool_try_reopen_primary();
     int pool_usable =
         allow_pool && slot_count <= CUDA_STREAM_DECODE_SIZED_SLOTS &&
         cuda_expert_pool_ensure(table->n_total_expert,
                                 table->gate_expert_bytes,
                                 table->down_expert_bytes,
-                                g_expert_pool.pass >= 2) != 0;
+                                g_expert_pool.pass >= 2, 0, 1) != 0;
 
     /*
      * Assign each selected expert a slot in the per-call table. Resident
@@ -31106,6 +31953,11 @@ static int cuda_stream_selected_cache_begin_load(
             g_stream_selected_cache.gate_capacity = g_expert_pool.gate_capacity[0];
             g_stream_selected_cache.up_capacity = g_expert_pool.up_capacity[0];
             g_stream_selected_cache.down_capacity = g_expert_pool.down_capacity[0];
+            g_stream_selected_cache.record_bytes = g_expert_pool.record_bytes;
+            g_stream_selected_cache.slab_base = NULL;
+            g_stream_selected_cache.slab_bytes = 0;
+            g_stream_selected_cache.slab_slots = g_expert_pool.slot_cap[0];
+            g_stream_selected_cache.slab_owned = 0;
             g_stream_selected_cache.aliased = 1;
             g_stream_selected_cache.logical_tier = 0;
             g_stream_selected_cache.model_map = table->model_map;
@@ -31135,14 +31987,14 @@ static int cuda_stream_selected_cache_begin_load(
     if (table_ids.size() > UINT32_MAX) return 0;
     if (table_ids.empty() && !cpu_used) return 0;
     const uint64_t table_count = table_ids.size();
-    /* Decode reserves one extra trailing slot as the shared zero expert. */
+    g_stream_table_ids = table_ids;
+    /* Decode reserves one extra trailing slot when the CPU offload is on:
+     * that is the zero record those experts are mapped to. */
     const uint64_t alloc_count = (slot_count == 6u) ? 7u : table_count;
     if (alloc_count > UINT64_MAX / table->gate_expert_bytes ||
         alloc_count > UINT64_MAX / table->down_expert_bytes) {
         return 0;
     }
-    const uint64_t table_gate_bytes = alloc_count * table->gate_expert_bytes;
-    const uint64_t table_down_bytes = alloc_count * table->down_expert_bytes;
     /* Prefill's batch selection is the only place where a layer's whole expert
      * union is known before it is staged, which is what a split placement
      * needs; report the plan for it when asked. */
@@ -31154,13 +32006,92 @@ static int cuda_stream_selected_cache_begin_load(
          g_stream_selected_cache.slot_selected_ptr)) {
         cuda_stream_selected_cache_release();
     }
-    if (ds4_gpu_set_current_device(logical_tier) != 0 ||
-        !cuda_stream_selected_ensure_slab(
-                table_gate_bytes, table_gate_bytes, table_down_bytes) ||
-        !cuda_stream_selected_ensure_i32(slot_count)) {
+    /* Prefill reserves a fixed staging prefix plus the whole seed area, so
+     * the slab never has to grow between chunks or at the phase boundary.
+     * Decode reuses whatever prefix the prefill left behind. */
+    uint32_t stage_slots = (uint32_t)alloc_count;
+    uint32_t seed_slots = 0;
+    if (!decode_sized) {
+        if (table->n_total_expert == UINT32_MAX) return 0;
+        stage_slots = table->n_total_expert + 1u;
+        seed_slots = g_stream_seed.count;
+    }
+    if (ds4_gpu_set_current_device(logical_tier) != 0) {
         cuda_stream_selected_cache_invalidate();
         return 0;
     }
+    /* Truncate the seed area to the VRAM actually available above the
+     * staging prefix. The prefix must stay on the device: pushing the whole
+     * table to mapped host memory to make room for seeds is a net loss. */
+    if (seed_slots != 0) {
+        size_t free_b = 0, total_b = 0;
+        uint32_t max_slots = 0;
+        if (g_stream_selected_cache.slab_base &&
+            g_stream_selected_cache.slab_slots >= stage_slots) {
+            /* The phase reserve already owns the region; its spare records
+             * are the seed budget, not whatever cudaMemGetInfo reports. */
+            max_slots = g_stream_selected_cache.slab_slots;
+        } else if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t record = table->gate_expert_bytes * 2u +
+                                    table->down_expert_bytes;
+            const uint64_t room = cuda_vram_room((uint64_t)free_b);
+            max_slots = record ? (uint32_t)(room / record) : 0;
+            if (max_slots < stage_slots) max_slots = stage_slots;
+        }
+        if (max_slots != 0) {
+            if ((uint64_t)stage_slots + seed_slots > max_slots) {
+                seed_slots = max_slots > stage_slots
+                    ? max_slots - stage_slots : 0;
+                if (seed_slots == 0) g_stream_seed.armed = 0;
+                g_stream_seed.count = seed_slots;
+                fprintf(stderr,
+                        "ds4: seed area truncated to %u experts (%u layers) "
+                        "by VRAM; decode seeds fill from layer 0 upward\n",
+                        seed_slots, table->n_expert_used
+                            ? seed_slots / table->n_expert_used : 0);
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    uint32_t want_slots = stage_slots;
+    if (seed_slots <= UINT32_MAX - stage_slots) want_slots += seed_slots;
+    if (!cuda_stream_selected_ensure_slab(want_slots,
+                                         table->gate_expert_bytes,
+                                         table->down_expert_bytes)) {
+        if (seed_slots != 0 &&
+            cuda_stream_selected_ensure_slab(stage_slots,
+                                             table->gate_expert_bytes,
+                                             table->down_expert_bytes)) {
+            g_stream_seed.armed = 0;
+            seed_slots = 0;
+            fprintf(stderr,
+                    "ds4: seed area truncated to 0 experts (no VRAM above "
+                    "staging); decode starts from ordinary pool misses\n");
+        } else {
+            cuda_stream_selected_cache_invalidate();
+            return 0;
+        }
+    }
+    g_stream_selected_cache.stage_slots =
+        g_stream_selected_cache.slab_slots >= stage_slots
+            ? stage_slots : g_stream_selected_cache.slab_slots;
+    g_stream_selected_cache.seed_slots =
+        g_stream_selected_cache.slab_slots >= g_stream_selected_cache.stage_slots
+            ? g_stream_selected_cache.slab_slots -
+                  g_stream_selected_cache.stage_slots
+            : 0;
+    if (g_stream_selected_cache.seed_slots > seed_slots) {
+        g_stream_selected_cache.seed_slots = seed_slots;
+    }
+    if (!cuda_stream_selected_ensure_i32(slot_count)) {
+        cuda_stream_selected_cache_invalidate();
+        return 0;
+    }
+    /* The slab is one allocation of three tensor planes, so the kernels keep
+     * their per-tensor strides even when the whole record is resident. */
+    const uint64_t table_stride = table->gate_expert_bytes;
+    const uint64_t table_dstride = table->down_expert_bytes;
     ds4_profiler_note_step_dev(DS4_PSTEP_HOST_MOE_ALLOC, prof_dst,
                                prof_now_ns() - stage_t_alloc0, 1, 0);
     /* With the down table in host memory, pool-to-table D2D copies would need
@@ -31179,8 +32110,8 @@ static int cuda_stream_selected_cache_begin_load(
      * it whenever the CPU set is in use so the GPU product for a CPU expert
      * is exactly zero (the engine supplies the real contribution). */
     if (cpu_used) {
-        const uint64_t zoff = 6ull * table->gate_expert_bytes;
-        const uint64_t zdoff = 6ull * table->down_expert_bytes;
+        const uint64_t zoff = 6ull * table_stride;
+        const uint64_t zdoff = 6ull * table_dstride;
         if (cudaMemsetAsync(g_stream_selected_cache.gate_ptr + zoff, 0,
                             (size_t)table->gate_expert_bytes,
                             g_stream_selected_upload_stream) != cudaSuccess ||
@@ -31229,6 +32160,16 @@ static int cuda_stream_selected_cache_begin_load(
         uint32_t n_pending = 0;
         const int admit_ok = slot_count == 6u && g_host_arena.enabled &&
                              g_host_arena.admit_threshold != UINT32_MAX;
+        static int admit_gate_reported;
+        if (!admit_gate_reported && getenv("DS4_PROF_DUMP")) {
+            admit_gate_reported = 1;
+            fprintf(stderr,
+                    "ds4: arena admit gate: slot_count %u (want 6), enabled %d, "
+                    "threshold %u, index %p\n",
+                    slot_count, g_host_arena.enabled,
+                    g_host_arena.admit_threshold,
+                    (const void *)g_host_arena.index);
+        }
         /* Support-model tables (MTP/DSpark) carry their own GGUF fd; the
          * main-model readers keep using g_model_fd. */
         const int read_fd = table->fd > 0 ? table->fd : g_model_fd;
@@ -31265,6 +32206,7 @@ static int cuda_stream_selected_cache_begin_load(
                 uint32_t claim = UINT32_MAX;
                 if (admit_ok && n_pending < 16u &&
                     cuda_host_arena_reserve(table->layer, (uint32_t)expert,
+                                            table->n_total_expert,
                                             table->gate_expert_bytes,
                                             table->down_expert_bytes, &claim)) {
                     const uint64_t off = g_host_arena.slot_off[claim];
@@ -31280,19 +32222,19 @@ static int cuda_stream_selected_cache_begin_load(
                                 (uint64_t)expert * table->gate_expert_bytes,
                             table->gate_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.gate_ptr,
-                            (uint64_t)t * table->gate_expert_bytes, 0, agate,
+                            (uint64_t)t * table_stride, 0, agate,
                             admit_gate});
             jobs.push_back({read_fd, table->up_offset +
                                 (uint64_t)expert * table->gate_expert_bytes,
                             table->gate_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.up_ptr,
-                            (uint64_t)t * table->gate_expert_bytes, 0, aup,
+                            (uint64_t)t * table_stride, 0, aup,
                             admit_up});
             jobs.push_back({read_fd, table->down_offset +
                                 (uint64_t)expert * table->down_expert_bytes,
                             table->down_expert_bytes, NULL, 0, 0, NULL,
                             g_stream_selected_cache.down_ptr,
-                            (uint64_t)t * table->down_expert_bytes, 0, adown,
+                            (uint64_t)t * table_dstride, 0, adown,
                             admit_down});
         }
 
@@ -37668,6 +38610,65 @@ static int cuda_expert_pool_seed_one(const ds4_gpu_stream_expert_table *table,
     return ok;
 }
 
+/* Fill the freshly allocated pool from the stashed hotlist. Admission walks
+ * the tier order, so the hottest entries land on the best card and the
+ * remainder spills to the warm tiers; fill_only guarantees the preload never
+ * evicts an expert it has already placed. */
+static int cuda_expert_pool_preload_hotlist(void) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid || g_hotlist_count == 0) return 0;
+    std::vector<uint32_t> order(g_hotlist_count);
+    for (uint32_t i = 0; i < g_hotlist_count; i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) {
+        if (g_hotlist[a].priority != g_hotlist[b].priority)
+            return g_hotlist[a].priority > g_hotlist[b].priority;
+        if (g_hotlist[a].layer != g_hotlist[b].layer)
+            return g_hotlist[a].layer < g_hotlist[b].layer;
+        return g_hotlist[a].expert < g_hotlist[b].expert;
+    });
+    uint32_t placed = 0;
+    for (uint32_t k = 0; k < g_hotlist_count; k++) {
+        const cuda_hotlist_entry &e = g_hotlist[order[k]];
+        if (e.layer < 0 || e.layer >= (int32_t)p->n_layer ||
+            e.expert < 0 || (uint32_t)e.expert >= p->n_total_expert) {
+            continue;
+        }
+        if (cuda_expert_pool_lookup((uint32_t)e.layer,
+                                    (uint32_t)e.expert) >= 0) {
+            continue;
+        }
+        const int32_t slot = cuda_expert_pool_admit(
+                (uint32_t)e.layer, (uint32_t)e.expert, 0, 1);
+        if (slot < 0) break;   /* every tier full: the preload is complete */
+        if (!g_hotlist_table_set[e.layer] ||
+            !cuda_expert_pool_seed_one(&g_hotlist_table[e.layer],
+                                       (uint32_t)e.expert, slot)) {
+            cuda_expert_pool_forget((uint32_t)e.layer,
+                                    (uint32_t)e.expert, slot);
+            fprintf(stderr,
+                    "ds4: CUDA expert pool preload stopped at layer %d "
+                    "expert %d after %u experts\n",
+                    e.layer, e.expert, placed);
+            break;
+        }
+        /* Give every seed the same nominal use so the preload is not
+         * immediately the coldest set, but do not rank the seeds: a stale
+         * hotlist rank outliving the runtime hot set measured worse. */
+        p->slot_uses[slot] = 1u;
+        placed++;
+    }
+    if (placed != 0) {
+        uint32_t cap = 0, used = 0;
+        for (int t = 0; t < p->n_tiers; t++) {
+            cap += p->slot_cap[t];
+            used += p->tier_used[t];
+        }
+        fprintf(stderr, "ds4: CUDA expert pool preload: %u/%u slots filled "
+                "from the hotlist across %d tier(s)\n", used, cap, p->n_tiers);
+    }
+    return (int)placed;
+}
+
 /* Prospective total pool capacity across all tiers, before allocation. The
  * engine sizes its hotlist preload from this so experts are seeded directly
  * into whichever tier (primary or an extra GPU) has room for them. */
@@ -37892,7 +38893,109 @@ extern "C" uint32_t ds4_gpu_stream_expert_cache_current_count(void) {
     return g_expert_pool.valid ? g_expert_pool.slots_used : 0;
 }
 
+/* The engine calls this at the start of every prompt, before the first
+ * prefill token. That is the phase boundary the unified allocator needs: open
+ * every tier and preload the hotlist here, not on the first decode token. */
+/* One expert region for the whole process: prefill staging and decode pool
+ * are the same bytes. Opened at the first streamed layer, after the dense
+ * weights and the KV cache are resident, so its fit check sees the real
+ * budget instead of a transient startup figure. */
+static void cuda_expert_region_open(const ds4_gpu_stream_expert_table *table) {
+    if (!table || table->n_total_expert == UINT32_MAX ||
+        table->gate_expert_bytes == 0 || table->down_expert_bytes == 0) {
+        return;
+    }
+    if (g_expert_pool.valid) return;
+    if (g_stream_handover.valid && g_stream_handover.shared) {
+        /* The region survived an earlier pool drop; re-admit it. */
+        (void)cuda_expert_pool_ensure(table->n_total_expert,
+                                      table->gate_expert_bytes,
+                                      table->down_expert_bytes, 1, 0, 1);
+        return;
+    }
+    const uint64_t record =
+        table->gate_expert_bytes * 2u + table->down_expert_bytes;
+    /* One record per routed expert plus a trailing zero record: the CPU
+     * expert offload maps its experts there so the GPU product is exactly
+     * zero. It also keeps the per-call table one slot wider than the six
+     * selections, which the staging layout relies on, so it is reserved
+     * unconditionally. */
+    const int zero_slot = 1;
+    const uint32_t slots = table->n_total_expert + 1u;
+    if (record == 0 || (uint64_t)slots > UINT64_MAX / record ||
+        (uint64_t)slots * record > (uint64_t)SIZE_MAX) {
+        return;
+    }
+    const uint64_t need = (uint64_t)slots * record;
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    /* This runs after the dense weights and the KV cache are resident, so the
+     * free figure is the real budget. Refuse the region instead of letting a
+     * later graph allocation OOM: the prefill then falls back to streaming and
+     * the pool sizes itself from what is left. */
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const uint64_t headroom = ds4_gpu_vram_headroom_bytes();
+    if ((uint64_t)free_b < need + headroom) {
+        /* On the per-layer load path: report the verdict once, not once per
+         * layer per token. */
+        static int skip_reported;
+        if (!skip_reported) {
+            skip_reported = 1;
+            fprintf(stderr,
+                    "ds4: expert region fit: need %llu B (%.2f MiB), free %llu "
+                    "B (%.2f MiB of %.2f MiB), headroom %llu B -> "
+                    "skip (does not fit)\n",
+                    (unsigned long long)need, (double)need / 1048576.0,
+                    (unsigned long long)free_b, (double)free_b / 1048576.0,
+                    (double)total_b / 1048576.0,
+                    (unsigned long long)headroom);
+        }
+        return;
+    }
+    const uint64_t bytes = need;
+    fprintf(stderr,
+            "ds4: expert region fit: need %llu B (%.2f MiB), free %llu B "
+            "(%.2f MiB of %.2f MiB), headroom %llu B -> allocate\n",
+            (unsigned long long)bytes, (double)bytes / 1048576.0,
+            (unsigned long long)free_b, (double)free_b / 1048576.0,
+            (double)total_b / 1048576.0, (unsigned long long)headroom);
+    void *base = NULL;
+    if (cudaMalloc(&base, (size_t)bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    g_stream_handover.valid = 1;
+    g_stream_handover.shared = 1;
+    g_stream_handover.base = base;
+    g_stream_handover.bytes = bytes;
+    g_stream_handover.gate_bytes = table->gate_expert_bytes;
+    g_stream_handover.down_bytes = table->down_expert_bytes;
+    g_stream_handover.record_bytes = record;
+    g_stream_handover.slots = slots;
+    g_stream_handover.stage_slots = slots;
+    g_stream_handover.zero_slot = zero_slot;
+    g_stream_handover.seed_count = 0;
+    if (!cuda_expert_pool_ensure(table->n_total_expert,
+                                 table->gate_expert_bytes,
+                                 table->down_expert_bytes, 1, 0, 1)) {
+        (void)cudaFree(base);
+        memset(&g_stream_handover, 0, sizeof(g_stream_handover));
+        return;
+    }
+    fprintf(stderr, "ds4: expert region: %.2f MiB (%u routed experts + a zero "
+            "record), staging and pool share it\n",
+            (double)bytes / 1048576.0, table->n_total_expert);
+}
+
 extern "C" void ds4_gpu_stream_expert_cache_reset_route_hotness(void) {
+    /* The shared region opens on the first streamed layer, once the session's
+     * dense weights, KV cache and graph buffers are already allocated. */
 }
 
 extern "C" void ds4_gpu_stream_expert_cache_release_resident(void) {
@@ -37925,16 +39028,44 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
     const uint32_t slots = n_tokens * n_selected;
     const int decode_sized = slots <= CUDA_STREAM_DECODE_SIZED_SLOTS;
     cuda_stream_phase_enter(decode_sized ? 2 : 1);
-    return cuda_stream_selected_cache_begin_load(
+    const int rc = cuda_stream_selected_cache_begin_load(
             table, selected_ids, slots, decode_sized);
+    if (rc) cuda_stream_seed_capture(table, selected_ids, slots);
+    return rc;
 }
 
+/* Stash the engine's ranked hotlist. The pool does not exist yet: the unified
+ * allocator opens it on every tier at the first prefill, then
+ * cuda_expert_pool_preload_hotlist fills the free slots best-tier first. */
 extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
         const ds4_gpu_stream_expert_table *table,
         const int32_t *expert_ids,
         const uint32_t *expert_priorities,
         uint32_t n_experts) {
-    (void)table; (void)expert_ids; (void)expert_priorities; (void)n_experts;
+    if (!table || !expert_ids || n_experts == 0) return 1;
+    if (table->layer >= DS4_CUDA_EXPERT_POOL_MAX_LAYERS) return 1;
+    g_hotlist_table[table->layer] = *table;
+    g_hotlist_table_set[table->layer] = 1;
+    for (uint32_t i = 0; i < n_experts; i++) {
+        const int32_t expert = expert_ids[i];
+        if (expert < 0 || (uint32_t)expert >= table->n_total_expert) continue;
+        const uint32_t priority =
+            expert_priorities ? expert_priorities[i] : (n_experts - i);
+        uint32_t j = 0;
+        for (; j < g_hotlist_count; j++) {
+            if (g_hotlist[j].layer == (int32_t)table->layer &&
+                g_hotlist[j].expert == expert) {
+                if (priority > g_hotlist[j].priority)
+                    g_hotlist[j].priority = priority;
+                break;
+            }
+        }
+        if (j != g_hotlist_count) continue;
+        if (g_hotlist_count >= DS4_CUDA_HOTLIST_MAX) break;
+        g_hotlist[g_hotlist_count++] = {
+            (int32_t)table->layer, expert, priority
+        };
+    }
     return 1;
 }
 
@@ -38258,33 +39389,40 @@ extern "C" void ds4_gpu_profiler_stats(ds4_profiler_stats *out) {
     out->host_arena_evictions = arena_stats.evictions;
     out->host_arena_evicted_fetches = arena_stats.evicted_fetches;
     out->host_arena_admission = (uint32_t)(arena_stats.admission ? 1 : 0);
-    /* Process-wide consumers that live on tier 0, measured once per sample. */
+    /* Model arenas are allocated on the compute tier. Caches and scratch are
+     * sampled per device below: a cudaMallocAsync reservation on a cache tier
+     * is real VRAM there, not part of its CUDA context. */
     uint64_t arena_bytes = 0;
     for (const cuda_model_arena &a : g_model_arenas) arena_bytes += a.bytes;
-    uint64_t pool_reserved = 0;
-    {
-        cudaMemPool_t defpool = NULL;
-        int dev0 = 0;
-        (void)cudaGetDevice(&dev0);
-        if (cudaDeviceGetDefaultMemPool(&defpool, dev0) == cudaSuccess &&
-            defpool != NULL) {
-            (void)cudaMemPoolGetAttribute(defpool,
-                                          cudaMemPoolAttrReservedMemCurrent,
-                                          &pool_reserved);
-        }
-        (void)cudaGetLastError();
-    }
     const int n = g_n_gpus > 0 ? g_n_gpus : 1;
     out->n_devices = n < DS4_PROFILER_MAX_DEV ? n : DS4_PROFILER_MAX_DEV;
     for (int t = 0; t < out->n_devices; t++) {
         ds4_profiler_device *d = &out->dev[t];
         d->device_id = g_gpu[t].device_id;
+        /* Label the card the way nvidia-smi and nvtop do. device_id stays the
+         * CUDA ordinal the backend uses for every allocation and dispatch. */
+        d->nvml_index = ds4_profiler_nvml_index(t);
+        if (d->nvml_index < 0) d->nvml_index = d->device_id;
         size_t free_b = 0, total_b = 0;
         int dev_ok = 1;
         if (cudaSetDevice(d->device_id) != cudaSuccess ||
             cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             (void)cudaGetLastError();
             dev_ok = 0;
+        }
+        {
+            /* cudaMallocAsync is used per device by the vendored MMQ scratch
+             * pool; its reserved high-water mark must not read as context. */
+            cudaMemPool_t defpool = NULL;
+            uint64_t reserved = 0;
+            if (cudaDeviceGetDefaultMemPool(&defpool, d->device_id) == cudaSuccess &&
+                defpool != NULL) {
+                (void)cudaMemPoolGetAttribute(defpool,
+                                              cudaMemPoolAttrReservedMemCurrent,
+                                              &reserved);
+            }
+            d->mempool_bytes = reserved;
+            (void)cudaGetLastError();
         }
         if (dev_ok) {
             d->vram_total_bytes = total_b;
@@ -38315,29 +39453,54 @@ extern "C" void ds4_gpu_profiler_stats(ds4_profiler_stats *out) {
         d->activation_bytes = g_prof_activation_bytes[t];
         d->scratch_bytes = g_gpu[t].scratch_bytes;
         d->tensor_bytes = g_gpu[t].used_bytes;
+        {
+            const ds4_gpu_graph_vram *gv = &g_prof_graph_vram[t];
+            d->graph_kv_raw_bytes = gv->kv_raw_bytes;
+            d->graph_kv_comp_bytes = gv->kv_comp_bytes;
+            d->graph_kv_state_bytes = gv->kv_state_bytes;
+            d->graph_prefill_bytes = gv->prefill_workspace_bytes;
+            d->graph_decode_bytes = gv->decode_workspace_bytes;
+            d->graph_output_bytes = gv->output_bytes;
+            d->graph_spec_bytes = gv->spec_bytes;
+            const uint64_t named =
+                d->graph_kv_raw_bytes + d->graph_kv_comp_bytes +
+                d->graph_kv_state_bytes + d->graph_prefill_bytes +
+                d->graph_decode_bytes + d->graph_output_bytes +
+                d->graph_spec_bytes;
+            d->graph_aux_bytes =
+                d->tensor_bytes > named ? d->tensor_bytes - named : 0;
+        }
         if (t == 0) {
             /* Dense (non-routed) residency lives on the compute tier. */
             d->dense_bytes = g_model_range_bytes + g_q8_f16_bytes + g_q8_f32_bytes;
             d->arena_bytes = arena_bytes;
             d->derived_bytes = g_derived_artifact_bytes;
-            d->temp_bytes = g_cuda_tmp_bytes + g_tt_scratch_bytes;
-            d->mempool_bytes = pool_reserved;
+            d->temp_bytes = g_cuda_tmp_bytes;
+            d->token_tile_bytes = g_tt_scratch_bytes;
             snprintf(d->type, sizeof(d->type), "dense");
         }
-        if (g_expert_pool.valid && t < g_expert_pool.n_tiers &&
-            g_expert_pool.slot_cap[t] != 0) {
+        /* The pool owns whole tiers, and a tier is a physical device. Match
+         * by device id rather than by the stats loop index: a single-tier
+         * pool may sit on the cache tier instead of device 0. */
+        for (int pt = 0; g_expert_pool.valid && pt < g_expert_pool.n_tiers;
+             pt++) {
+            if (g_expert_pool.device[pt] != d->device_id ||
+                g_expert_pool.slot_cap[pt] == 0) {
+                continue;
+            }
             /* Report residency, not ceiling: the expert-distribution header
              * derives the cold/SSD count from what is actually resident, so
              * an unfilled pool must not overstate GPU-resident experts. */
             uint32_t resident = 0;
-            for (uint32_t s = g_expert_pool.slot_base[t];
-                 s < g_expert_pool.slot_base[t] + g_expert_pool.slot_cap[t]; s++) {
+            for (uint32_t s = g_expert_pool.slot_base[pt];
+                 s < g_expert_pool.slot_base[pt] +
+                         g_expert_pool.slot_cap[pt]; s++) {
                 if (g_expert_pool.slot_layer[s] >= 0) resident++;
             }
-            d->expert_count = resident;
-            d->expert_bytes = g_expert_pool.gate_capacity[t] +
-                              g_expert_pool.up_capacity[t] +
-                              g_expert_pool.down_capacity[t];
+            d->expert_count += resident;
+            d->expert_bytes += g_expert_pool.base[pt]
+                               ? (uint64_t)g_expert_pool.slot_cap[pt] *
+                                     g_expert_pool.record_bytes : 0;
             d->expert_size_bytes =
                 g_expert_pool.gate_expert_bytes * 2u +
                 g_expert_pool.down_expert_bytes;
@@ -38360,6 +39523,51 @@ extern "C" void ds4_gpu_profiler_stats(ds4_profiler_stats *out) {
                              g_prof_expert_type[0] ? g_prof_expert_type : "routed");
                 }
             }
+        }
+        /* Prefill staging is not a tensor and can live on the cache tier,
+         * not just the compute tier: one whole-record slab, or the gate/up
+         * pair of the split fallback. Report it on the device that owns it,
+         * otherwise its bytes hide inside that device's residual. This runs
+         * after the pool and hot-bank rows for two reasons: the handover
+         * dedup needs the final expert_bytes, and a slab the pool borrowed
+         * (region or startup slab, slab_base != NULL && !slab_owned) is pool
+         * memory — counting it here as well showed one region three times
+         * and drove the residual/context residual to zero. */
+        const int stage_tier = g_stream_selected_cache.logical_tier;
+        const int stage_dev =
+            stage_tier >= 0 && stage_tier < g_n_gpus
+                ? g_gpu[stage_tier].device_id : 0;
+        if (d->device_id == stage_dev) {
+            if (g_stream_selected_cache.slab_owned) {
+                d->staging_bytes = g_stream_selected_cache.slab_bytes;
+            } else if (g_stream_selected_cache.slab_base == NULL &&
+                       g_stream_selected_cache.gate_ptr != NULL &&
+                       !g_stream_selected_cache.gate_host_mapped &&
+                       g_stream_selected_cache.slab_slots != 0) {
+                d->staging_bytes =
+                    2u * (uint64_t)g_stream_selected_cache.slab_slots *
+                    g_stream_selected_cache.gate_expert_bytes;
+            }
+            if (g_stream_handover.valid &&
+                g_stream_handover.bytes > d->expert_bytes) {
+                d->staging_bytes += g_stream_handover.bytes - d->expert_bytes;
+            }
+        }
+        {
+            const uint64_t engine =
+                d->dense_bytes + d->arena_bytes + d->derived_bytes +
+                d->temp_bytes + d->token_tile_bytes + d->scratch_bytes +
+                d->expert_bytes + d->staging_bytes + d->mempool_bytes +
+                d->tensor_bytes;
+            const uint64_t outside = d->vram_used_bytes > engine
+                ? d->vram_used_bytes - engine : 0;
+            /* NVML knows what other processes hold on this card; what remains
+             * after their bytes is the CUDA context and its mappings. Keeping
+             * the two apart is what makes the display's VRAM visible instead
+             * of calling all of it "CUDA+desktop". */
+            d->desktop_bytes = ds4_profiler_external_vram(t);
+            if (d->desktop_bytes > outside) d->desktop_bytes = outside;
+            d->context_bytes = outside - d->desktop_bytes;
         }
     }
     (void)cudaSetDevice(0);

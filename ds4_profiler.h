@@ -32,7 +32,8 @@ extern "C" {
 /* Per-device snapshot. Byte fields are raw; the profiler pane turns them into
  * the human-facing composition. */
 typedef struct {
-    int      device_id;
+    int      device_id;              /* CUDA ordinal (fastest-first order) */
+    int      nvml_index;             /* nvidia-smi/NVML index (PCI bus order) */
     uint64_t vram_used_bytes;
     uint64_t vram_total_bytes;
     uint64_t pcie_tx_bytes;          /* cumulative bytes into the device */
@@ -41,13 +42,30 @@ typedef struct {
     uint64_t dense_bytes;            /* model range cache + q8 derived caches */
     uint64_t arena_bytes;            /* resident non-routed weight arena */
     uint64_t derived_bytes;          /* derived weight artifacts */
-    uint64_t temp_bytes;             /* reusable temp + token-tile scratch */
+    uint64_t temp_bytes;             /* reusable CUDA temp buffers */
+    uint64_t token_tile_bytes;       /* token-tile kernel scratch */
     uint64_t tensor_bytes;           /* all graph tensor allocations */
     uint64_t mempool_bytes;          /* cudaMallocAsync pool reserved */
     uint64_t scratch_bytes;          /* per-device graph scratch */
     uint64_t expert_bytes;           /* resident routed-expert bytes */
     uint64_t expert_size_bytes;      /* bytes per resident expert */
     uint32_t expert_count;           /* resident expert slots */
+    /* Graph VRAM by purpose, published by the engine once the layout exists.
+     * These partition the graph tensor allocator's bytes; `graph_aux_bytes`
+     * is the remainder after the named buffers, so the panel never needs an
+     * unnamed "other" row. */
+    uint64_t graph_kv_raw_bytes;
+    uint64_t graph_kv_comp_bytes;
+    uint64_t graph_kv_state_bytes;
+    uint64_t graph_prefill_bytes;
+    uint64_t graph_decode_bytes;
+    uint64_t graph_output_bytes;
+    uint64_t graph_spec_bytes;       /* MTP/DSpark draft model */
+    uint64_t graph_aux_bytes;        /* graph allocator bookkeeping */
+    uint64_t desktop_bytes;          /* other processes, from NVML */
+    uint64_t context_bytes;          /* CUDA context/runtime outside the above */
+    uint64_t staging_bytes;          /* whole-expert prefill staging slab */
+    uint64_t driver_bytes;           /* CUDA context, driver and desktop apps */
     uint64_t weight_bytes;           /* cumulative weight/expert bytes loaded in */
     uint64_t activation_bytes;       /* cumulative activation traffic, both ways */
     char     type[DS4_PROFILER_TYPE_LEN];        /* dense weight type label */
@@ -189,6 +207,21 @@ void ds4_gpu_profiler_set_device_resident(int device_id,
                                           uint64_t dense_bytes,
                                           uint32_t expert_entries,
                                           uint64_t expert_bytes);
+
+/* Exact graph-VRAM categories, summed from the live tensors by the engine.
+ * `tier` is the logical engine tier, not the CUDA ordinal. Zeroing every tier
+ * after a graph is freed keeps the panel from reporting a dead layout. */
+typedef struct {
+    uint64_t kv_raw_bytes;           /* persistent attention KV */
+    uint64_t kv_comp_bytes;          /* compressed/index KV caches */
+    uint64_t kv_state_bytes;         /* compressor state and snapshots */
+    uint64_t prefill_workspace_bytes;/* batch hidden/MoE scratch */
+    uint64_t decode_workspace_bytes; /* per-token hidden/MoE scratch */
+    uint64_t output_bytes;           /* output head, logits, MTP scratch */
+    uint64_t spec_bytes;             /* verifier/draft logits and captures */
+} ds4_gpu_graph_vram;
+void ds4_gpu_profiler_set_graph_vram(int tier, const ds4_gpu_graph_vram *v);
+void ds4_gpu_profiler_clear_graph_vram(void);
 
 /* Tell the profiler which PCI device backs a CUDA device index. The device
  * panel samples NVML, which enumerates cards by PCI bus order, while every
@@ -460,7 +493,8 @@ typedef struct {
 /* Device state sampled at record start and end for EVERY device in the
  * machine, not only the ones used by inference. */
 typedef struct {
-    int      device;
+    int      device;                 /* engine/CUDA index used for the mapping */
+    int      nvml_index;             /* nvidia-smi's index for the same card */
     char     name[48];
     uint32_t util_pct;
     uint64_t mem_used;
@@ -476,6 +510,13 @@ int  ds4_profiler_event_snapshot(ds4_prof_event *out, int max);
 /* True when DS4_PROFILE_TRACE is set or the TUI asked for records. */
 int  ds4_profiler_trace_enabled(void);
 int  ds4_profiler_dev_state_snapshot(ds4_prof_dev_state *out, int max);
+/* Translate an engine device index into the number nvidia-smi prints. CUDA
+ * enumerates fastest-first; NVML enumerates by PCI bus order, so a panel that
+ * labels cards with the CUDA ordinal disagrees with every external tool. */
+int  ds4_profiler_nvml_index(int cuda_index);
+/* VRAM held on this engine device by processes other than this one, from
+ * NVML's process lists. Zero when NVML cannot enumerate them. */
+uint64_t ds4_profiler_external_vram(int cuda_index);
 
 /* ---- per token / per prefill chunk records ------------------------------
  * One record per decoded token or prefilled chunk. Records are bounded and
@@ -705,7 +746,7 @@ size_t ds4_profiler_records_dump(char *buf, size_t buflen, int kind, int limit);
  * their full detail. This is what --profile-dump writes. */
 size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit);
 /* Human byte count: at most three decimals, largest unit that keeps the value
- * below 1024 ("512 B", "6.75 MiB", "18 GiB"). */
+ * in GiB when it is at least 1 GiB, otherwise in MiB. */
 void   ds4_profiler_format_bytes(char *out, size_t cap, uint64_t bytes);
 
 #ifdef __cplusplus

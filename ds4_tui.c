@@ -37,7 +37,10 @@ static double tui_now(void) {
  * at the pane edge and can be scrolled sideways by the row cursor. */
 enum {
     ST_NORMAL = 0, ST_DIM, ST_BOLD, ST_CYAN, ST_GREEN, ST_YELLOW,
-    ST_RED, ST_BLUE, ST_MAGENTA, ST_GRAY, ST_TITLE, ST_USER, ST_ASSISTANT
+    ST_RED, ST_BLUE, ST_MAGENTA, ST_GRAY, ST_TITLE, ST_USER, ST_ASSISTANT,
+    /* Extra hues for the device-composition bar. One color per allocation
+     * class, so a segment and its table row always read as the same thing. */
+    ST_ORANGE, ST_TEAL, ST_PINK, ST_LIME, ST_LAVENDER, ST_BROWN
 };
 
 #define ST_NOWRAP 0x40
@@ -46,6 +49,8 @@ static const char *k_sgr[] = {
     "\x1b[0m", "\x1b[90m", "\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m",
     "\x1b[31m", "\x1b[34m", "\x1b[35m", "\x1b[37m", "\x1b[1;36m",
     "\x1b[1;36m", "\x1b[1;32m",
+    "\x1b[38;5;208m", "\x1b[38;5;37m", "\x1b[38;5;213m",
+    "\x1b[38;5;154m", "\x1b[38;5;141m", "\x1b[38;5;137m",
 };
 
 typedef struct {
@@ -213,7 +218,7 @@ struct ds4_tui {
     int tl_scroll;               /* first visible row of the overlay        */
     tui_doc tl_doc;              /* the overlay's own document              */
 
-    /* live history (nvtop-style) */
+    /* live history */
     double h_tps[TUI_HIST], h_ms[TUI_HIST];
     double h_ssd[TUI_HIST], h_ram[TUI_HIST];
     uint8_t h_util[DS4_PROF_REC_MAX_DEV][TUI_HIST];
@@ -1269,13 +1274,6 @@ static void hist_series_u8(const ds4_tui *t, const uint8_t *src, double *out, in
     for (int i = 0; i < n; i++) out[i] = src[(start + i) % TUI_HIST];
 }
 
-/* History samples that fit in a block next to a label: label plus a value take
- * a fixed prefix, the rest of the column is history. */
-static int row_spark_len(int w, const char *label) {
-    const int sp = w - 4 - (int)strlen(label);
-    return sp < 4 ? 4 : sp;
-}
-
 /* A live strip: label, as much history as the column can hold, current value
  * right aligned. Every part is sized from the block width, so the row is
  * exactly as wide as the column: a long value like "2.243 GiB/s" takes room
@@ -1295,19 +1293,6 @@ static void spark_line(tui_block *b, const char *label, const double *v, int n,
     doc_printf(&b->doc, ST_GRAY | ST_NOWRAP, "  %-12.12s ", label);
     doc_puts(&b->doc, s.s ? s.s : "", ST_GRAY | ST_NOWRAP);
     doc_printf(&b->doc, ST_GRAY | ST_NOWRAP, " %10s", value);
-    free(s.s);
-}
-
-/* label then spark, no value: the recent-history row of a device card. */
-static void spark_row(tui_block *b, const char *label, const double *v, int n,
-                      double max, const char *color) {
-    int sp = row_spark_len(b->w, label);
-    if (sp > n) sp = n;
-    const int skip = n - sp;
-    sbuf s;
-    memset(&s, 0, sizeof(s));
-    spark(&s, v + skip, sp, max, color);
-    doc_line(&b->doc, ST_GRAY | ST_NOWRAP, "   %s %s", label, s.s ? s.s : "");
     free(s.s);
 }
 
@@ -2304,12 +2289,13 @@ static void timeline_render(ds4_tui *t, tui_doc *d, int width, int wide) {
         const double dma_ms = ds4_tl_lane_us(&t->tl, DS4_TL_DMA) / 1000.0;
         if (dma_ms > 0.0) {
             const double demand_ms = ds4_tl_lane_us(&t->tl, DS4_TL_XFER) / 1000.0;
+            const double dma_gib = (double)t->tl_dma_bytes / 1073741824.0;
             doc_line(d, ST_TITLE,
-                     " copy stream %.1f ms of %.1f (%.0f%% busy), %.0f MiB at"
-                     " %.1f GB/s; demand spanned %.1f ms",
+                     " copy stream %.1f ms of %.1f (%.0f%% busy), %.2f GiB at"
+                     " %.2f GiB/s; demand spanned %.1f ms",
                      dma_ms, wall_ms, wall_ms > 0 ? 100.0 * dma_ms / wall_ms : 0.0,
-                     (double)t->tl_dma_bytes / (1024.0 * 1024.0),
-                     dma_ms > 0 ? (double)t->tl_dma_bytes / (dma_ms * 1e6) : 0.0,
+                     dma_gib,
+                     dma_ms > 0 ? dma_gib / (dma_ms / 1000.0) : 0.0,
                      demand_ms);
         }
         const double covered = ds4_tl_union_us(&t->tl) / 1000.0;
@@ -2554,55 +2540,143 @@ static void build_detail(ds4_tui *t) {
     }
 }
 
+/* One row of the VRAM composition graph. Every row is a named allocation
+ * purpose; the backend publishes graph categories and its own slabs, so there
+ * is no catch-all row. The device card draws a stacked bar from these rows and
+ * then lists them in the same color, so a segment can be read back to its row
+ * without a legend. */
+typedef struct {
+    const char *label;
+    uint64_t    bytes;
+    uint8_t     style;
+} vram_row;
+
+static void vram_bytes(char *out, size_t cap, uint64_t bytes) {
+    ds4_profiler_format_bytes(out, cap, bytes);
+}
+
+/* One row: label, bytes, share of the card. No per-row bar: the single
+ * stacked bar above is the picture, and repeating it row by row was both
+ * noisy and less precise than the full-width summary. */
+static void vram_graph_row(tui_doc *d, const vram_row *r, uint64_t total) {
+    char bytes[24];
+    vram_bytes(bytes, sizeof(bytes), r->bytes);
+    const double pct = total ? 100.0 * (double)r->bytes / (double)total : 0.0;
+    doc_line(d, r->style, "  %-26.26s %8s %5.1f%%",
+             r->label, bytes, pct);
+}
+
+/* Stacked occupancy bar. The cumulative rounding keeps the segments exact:
+ * every segment starts where the previous one ended, so a tiny component is
+ * never rounded into a gap. Free VRAM closes the bar in dim shade. */
+static void vram_stack_bar(tui_doc *d, const vram_row *rows, int n,
+                           uint64_t total, int barw) {
+    if (barw <= 0) return;
+    uint64_t cum = 0;
+    int col = 0;
+    for (int i = 0; i < n; i++) {
+        cum += rows[i].bytes;
+        int end = total
+            ? (int)((double)cum * (double)barw / (double)total + 0.5)
+            : 0;
+        if (end > barw) end = barw;
+        const char *glyph = strcmp(rows[i].label, "free") == 0
+            ? "\u2591" : "\u2588";
+        for (; col < end; col++) doc_putn(d, glyph, 3, rows[i].style);
+    }
+    for (; col < barw; col++) doc_putn(d, "\u2591", 3, ST_DIM);
+}
+
+static uint64_t vram_host_cat(const ds4_prof_view *v, const char *name) {
+    uint64_t b = 0;
+    for (int i = 0; i < v->host.dense_n; i++) {
+        if (strcmp(v->host.dense[i].name, name) == 0) b += v->host.dense[i].bytes;
+    }
+    return b;
+}
+
 static void build_devices(ds4_tui *t) {
     tui_doc *d = &t->prof;
     doc_clear(d);
     ds4_prof_view *v = t->view;
-    doc_line(d, ST_TITLE, " Devices (nvtop style)");
-    /* One card per device plus the host, laid out as blocks: a machine with two
-     * GPUs and a 60 column pane stack the cards, a wide pane puts them beside
-     * each other, and the strips grow with the column they get. */
-    const int nb = v->dev_n + 1;
-    const double ssd_peak = 2e9;
-    double series[TUI_HIST];
-    for (int i = 0; i < nb; i++) {
-        tui_block *b = block_alloc(t, nb, 42, i);
-        if (i < v->dev_n) {
-            const ds4_prof_dev_state *dev = &v->dev[i];
-            const char *name = dev->name;
-            if (!strncmp(name, "NVIDIA GeForce ", 15)) name += 15;
-            doc_line(&b->doc, ST_TITLE, " GPU%d  %s", dev->device, name);
-            char bu[24], bt[24];
-            ds4_profiler_format_bytes(bu, sizeof(bu), dev->mem_used);
-            ds4_profiler_format_bytes(bt, sizeof(bt), dev->mem_total);
-            const double mem = dev->mem_total
-                ? 100.0 * (double)dev->mem_used / (double)dev->mem_total : 0;
-            /* Values sit right after their label: a number pinned to the far
-             * edge of a wide card reads as detached from what it measures. */
-            doc_line(&b->doc, ST_NORMAL, "   util  %3u%%", dev->util_pct);
-            doc_line(&b->doc, ST_NORMAL, "   vram  %s / %s  %3.0f%%", bu, bt, mem);
-            int ns = row_spark_len(b->w, "recent util");
-            if (ns > t->h_n) ns = t->h_n;
-            hist_series_u8(t, t->h_util[i], series, ns);
-            spark_row(b, "recent util", series, ns, 100, "\x1b[36m");
-        } else {
-            doc_line(&b->doc, ST_TITLE, " Host");
-            const double ram_used = (double)v->host_ram_used;
-            const double ram_total = ram_used + (double)v->host_ram_avail;
-            char bu[24], bt[24], bs[24];
-            ds4_profiler_format_bytes(bu, sizeof(bu), (uint64_t)ram_used);
-            ds4_profiler_format_bytes(bt, sizeof(bt), (uint64_t)ram_total);
-            doc_line(&b->doc, ST_NORMAL, "   RAM   %s / %s  %3.0f%%", bu, bt,
-                     ram_total > 0 ? 100.0 * ram_used / ram_total : 0);
-            ds4_profiler_format_bytes(bs, sizeof(bs), v->ssd_read_bytes);
-            doc_line(&b->doc, ST_GRAY, "   SSD read total %s", bs);
-            int ns = row_spark_len(b->w, "recent SSD");
-            if (ns > t->h_n) ns = t->h_n;
-            hist_series(t, t->h_ssd, series, ns);
-            spark_row(b, "recent SSD", series, ns, ssd_peak, "\x1b[33m");
-        }
+    const ds4_profiler_stats *st = &v->stats;
+    doc_line(d, ST_TITLE, " VRAM occupation by device");
+    if (st->n_devices == 0) {
+        doc_line(d, ST_GRAY, "  no CUDA device state reported");
+        return;
     }
-    doc_blocks(t, d, nb, 42);
+    /* One card per device, stacked at the full pane width. The stacked bar
+     * and the table below it then use every column the pane has. */
+    tui_block *b = block_alloc(t, 1, 42, 0);
+    for (int i = 0; i < st->n_devices; i++) {
+        const ds4_profiler_device *dev = &st->dev[i];
+        const char *name = dev->name[0] ? dev->name : "device";
+        if (!strncmp(name, "NVIDIA GeForce ", 15)) name += 15;
+        if (i) doc_line(&b->doc, ST_NORMAL, "");
+        /* The list is in tier order; device_id is the physical CUDA index.
+         * They need not agree, so name both instead of calling tier i GPU i. */
+        doc_line(&b->doc, ST_TITLE, " Tier %d · GPU%d  %s", i,
+                 dev->nvml_index, name);
+
+        const uint64_t total = dev->vram_total_bytes;
+        const uint64_t free_bytes = total > dev->vram_used_bytes
+            ? total - dev->vram_used_bytes : 0;
+        char bu[24], bt[24];
+        vram_bytes(bu, sizeof(bu), dev->vram_used_bytes);
+        vram_bytes(bt, sizeof(bt), total);
+
+        /* Dense weights live on tier 0. Split them into the categories the
+         * engine already tracks by tensor name; everything else is the
+         * non-routed/always-resident remainder. A cache tier reports only
+         * its own dense slab, if any. */
+        uint64_t emb = 0, attn = 0, norm = 0, head = 0;
+        if (i == 0) {
+            emb  = vram_host_cat(v, "emb");
+            attn = vram_host_cat(v, "attn");
+            norm = vram_host_cat(v, "norm");
+            head = vram_host_cat(v, "out");
+        }
+        const uint64_t split = emb + attn + norm + head;
+        const uint64_t dense_other =
+            i == 0 ? (dev->dense_bytes > split ? dev->dense_bytes - split : 0)
+                   : dev->dense_bytes;
+
+        const vram_row rows[] = {
+            { "dense & non-routed weights", dense_other,       ST_CYAN     },
+            { "KV cache",            dev->graph_kv_raw_bytes +
+                                     dev->graph_kv_comp_bytes +
+                                     dev->graph_kv_state_bytes, ST_RED    },
+            { "attention",           attn,                      ST_GREEN    },
+            { "norm",                norm,                      ST_YELLOW   },
+            { "output head",         head,                      ST_BLUE     },
+            { "embedding",           emb,                       ST_MAGENTA  },
+            { "expert pool",         dev->expert_bytes +
+                                     dev->staging_bytes,       ST_PINK     },
+            { "CUDA graphs",         dev->graph_aux_bytes,      ST_TEAL     },
+            { "scratch & temp",      dev->graph_prefill_bytes +
+                                     dev->graph_decode_bytes +
+                                     dev->scratch_bytes +
+                                     dev->temp_bytes +
+                                     dev->token_tile_bytes +
+                                     dev->mempool_bytes,        ST_ORANGE   },
+            { "CUDA context",        dev->context_bytes,        ST_GRAY     },
+            { "desktop apps",        dev->desktop_bytes,        ST_BROWN    },
+            { "free",                free_bytes,                ST_DIM      },
+        };
+        const int nr = (int)(sizeof(rows) / sizeof(rows[0]));
+
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "  %s / %s ", bu, bt);
+        int barw = b->w - (int)strlen(prefix);
+        if (barw < 4) barw = 4;
+        doc_puts(&b->doc, prefix, ST_NORMAL);
+        vram_stack_bar(&b->doc, rows, nr, total, barw);
+        doc_nl(&b->doc);
+
+        for (int r = 0; r < nr; r++)
+            vram_graph_row(&b->doc, &rows[r], total);
+    }
+    doc_blocks(t, d, 1, 42);
 }
 
 static void build_experts(ds4_tui *t) {
@@ -2767,14 +2841,36 @@ static void build_help(ds4_tui *t) {
         break;
     case PV_DEVICES:
         para_put(d, ST_GRAY,
-                 "A spark strip is that series' recent history, scaled to its own "
-                 "peak, with the current value on the right. VRAM and RAM are used "
-                 "of total on that device and on the host; the SSD strip is scaled "
-                 "to a fixed 2 GB/s so a slow disk still shows its shape. Cards are "
-                 "numbered the way the engine numbers them, which is CUDA device "
-                 "order (fastest first) and not nvidia-smi order, so GPU0 here is "
-                 "the compute card the timeline calls gpu0, even when nvidia-smi "
-                 "puts it second.");
+                 "Each device card is one stacked bar plus the same rows in the "
+                 "same colors. Every row is a single allocation class, never a sum "
+                 "of unrelated things. dense & non-routed weights: shared experts, "
+                 "router, compressor, hyper-connections and the other always-"
+                 "resident transformer weights. embedding: the token embedding "
+                 "table. attention: attention Q/K/V, output projection and indexer "
+                 "weights. norm: normalization, sink and bias tensors. output head: "
+                 "the final projection and logits. KV cache: raw and compressed KV "
+                 "rows plus per-layer attention and indexer state. expert pool: "
+                 "routed experts resident on this device plus the phase-owned "
+                 "prefill staging prefix that becomes the decode pool at handover "
+                 "(257 whole-expert records = 1734.75 MiB on tier 0 for this 256-routed "
+                 "model); decode and prefill share one pool, so there is no "
+                 "separate prefill pool row. Every size is printed in GiB or "
+                 "MiB. CUDA graphs: "
+                 "graph allocator bookkeeping, slot tables and padding outside the "
+                 "named graph buffers. scratch & temp: prefill and decode "
+                 "workspaces, per-device kernel scratch, token-tile scratch and "
+                 "the cudaMallocAsync reservation. CUDA context: the "
+                 "driver/runtime context and its mappings left after every named "
+                 "allocation. desktop apps: VRAM held by other processes, read "
+                 "from NVML's process lists (the display and its compositor "
+                 "usually live here). free: unallocated device VRAM.");
+        para_put(d, ST_GRAY,
+                 "The bar is scaled to the device's total VRAM and uses the full "
+                 "pane width, so a small KV block stays visible next to the "
+                 "weights. Cards follow tier order: tier 0 is the compute card, "
+                 "later tiers are caches. The GPU number is the nvidia-smi/NVML "
+                 "index (PCI bus order), so it need not match the tier number or "
+                 "the CUDA ordinal used internally.");
         break;
     case PV_EXPERTS:
         para_put(d, ST_GRAY,

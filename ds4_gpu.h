@@ -316,6 +316,20 @@ typedef struct {
 int ds4_gpu_device_cache_tensors(int device_id,
                                  const ds4_tensor_range *ranges,
                                  int n_ranges);
+/* Capability probe for the dense relocation (embedding/lm-head homed on the
+ * cache tier): 1 when the compute tier can dereference the cache tier's
+ * memory through a validated peer path. Callers must ask this BEFORE
+ * installing the buckets anywhere — on no-P2P machines the placement is
+ * unservable (a kernel reading another GPU's memory is an illegal memory
+ * access), and the buckets keep streaming from the mapped host view. */
+int ds4_gpu_dense_reloc_peer_ok(void);
+/* Register model ranges that were installed on a non-primary tier (the
+ * embedding/lm-head buckets) so device-0 kernel lookups may cross the
+ * validated peer path to them. head_i marks the lm-head range whose compute
+ * tier copy is ping-ponged per phase. Refused when the peer path is not
+ * validated (see ds4_gpu_dense_reloc_peer_ok). */
+int ds4_gpu_reloc_dense_register(const ds4_tensor_range *ranges,
+                                 int n_ranges, int head_i);
 /* Override the slab-alloc safety margin (MiB) for a device; 0 restores the
  * 2 GiB default. Intended for a non-primary expert-cache tier. */
 void ds4_gpu_device_cache_set_safety_mib(int device_id, int mib);
@@ -326,7 +340,7 @@ int ds4_gpu_device_cache_support_tensors(int device_id,
                                          int n_ranges,
                                          int from_main_map);
 uint64_t ds4_gpu_tier_free_vram(int logical_tier);
-/* VRAM every device keeps unallocated (default 100 MiB, env
+/* VRAM every device keeps unallocated (default 128 MiB, env
  * DS4_CUDA_VRAM_HEADROOM_MIB). Budgets that size themselves from free VRAM
  * subtract this floor; ds4_gpu_vram_headroom_check logs any device found at
  * or inside it after a named phase. Non-CUDA backends return the default. */
@@ -409,7 +423,21 @@ typedef struct ds4_gpu_stream_expert_table {
      * apart. */
     uint32_t    n_embd;
     uint32_t    n_ff_exp;
+    /* Whole-model shape for demand seeding: the last prefill chunk's router
+     * names the first decode token's experts, and copying them into the pool
+     * needs the number of routed layers and the top-k. */
+    uint32_t    n_layer;
+    uint32_t    n_expert_used;
+    /* Set only for the chunk that ends at the prompt boundary. */
+    int         prefill_last;
 } ds4_gpu_stream_expert_table;
+/* Print the per-device VRAM distribution (free and owned classes) at a
+ * named startup/phase point. No-op on backends that cannot report it. */
+
+/* Reserve the CUDA streaming expert region (whole expert records) before the
+ * context allocates KV and scratch, so the phase budget owns it once per
+ * context instead of racing the context for leftovers. Returns granted slots. */
+
 /* Which device's cache tier already holds (layer, expert), or -1. The prefill
  * split planner asks this to price residency instead of assuming it. */
 int ds4_gpu_expert_tier_owner(uint32_t layer, uint32_t expert);
@@ -487,6 +515,10 @@ int ds4_gpu_host_arena_seed(const ds4_gpu_stream_expert_table *table,
  * DS4_HOST_ARENA_ADMIT environment variable still overrides this for
  * experiments. */
 void ds4_gpu_host_arena_set_admission(uint32_t threshold);
+/* Re-derive the runtime-admission decision from the current pin fill. Runs
+ * even when the preload spread seeded nothing, so an arena without a
+ * --expert-arena-preload still arms admission for live reads. */
+void ds4_gpu_host_arena_admission_arm(void);
 /* Arena residency and the traffic that keeps it honest. `hits` are selections
  * served from pinned memory with no read; `misses` needed storage. Once the
  * arena is full, `admissions` equals `evictions`, and `evicted_fetches` counts

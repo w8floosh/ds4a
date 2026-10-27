@@ -73,7 +73,7 @@ reads, so this fork adds:
   cursor that never pins the viewport. Controls and engine stderr go to the
   console, never into the assistant text. The profiler has five views:
   aggregate cost, a compact token/prefill-chunk list, a full per-record detail
-  page, live devices (nvtop-style), and expert residency. The help pane follows
+  page, live VRAM occupation by component, and expert residency. The help pane follows
   the visible profiler view with an explanation of its numbers and lists every
   hotkey. `Ctrl-Y` copies the focused pane to the terminal clipboard over OSC 52
   (`set-clipboard on` in tmux); `Y` in the profiler copies the whole visible view

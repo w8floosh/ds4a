@@ -142,6 +142,146 @@ static void cli_notice(const char *fmt, ...) {
     else printf("%s", buf);
 }
 
+/* Startup output belongs to the console pane too. The TUI owns the screen from
+ * the first frame, so anything the engine prints while loading would be erased
+ * by the first redraw. Before the engine opens, an interactive run points both
+ * streams at an unlinked temp file; once the UI is up the captured bytes are
+ * replayed into the console pane. A run that dies during load, before the UI
+ * exists, gets the same bytes on the real terminal at exit instead. */
+static FILE *tui_prelog;
+static int tui_prelog_out_fd = -1;   /* saved stdout */
+static int tui_prelog_err_fd = -1;   /* saved stderr */
+static int tui_prelog_delivered;
+
+static char *tui_prelog_read(size_t *len) {
+    *len = 0;
+    if (!tui_prelog) return NULL;
+    fflush(stdout);
+    fflush(stderr);
+    const int fd = fileno(tui_prelog);
+    const off_t end = lseek(fd, 0, SEEK_END);
+    if (end <= 0 || end > (off_t)(64u << 20)) return NULL;
+    char *buf = malloc((size_t)end + 1);
+    if (!buf) return NULL;
+    if (lseek(fd, 0, SEEK_SET) != 0) { free(buf); return NULL; }
+    size_t got = 0;
+    while (got < (size_t)end) {
+        ssize_t n = read(fd, buf + got, (size_t)end - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    buf[got] = '\0';
+    *len = got;
+    if (lseek(fd, 0, SEEK_END) < 0) { /* keep going: replay already copied */ }
+    return buf;
+}
+
+/* ANSI escapes made it into the capture only from raw fprintf calls; the pane
+ * stores plain styled text, so drop the sequences rather than print them. */
+static size_t tui_prelog_strip(char *s, size_t n) {
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)s[i] != 0x1b) { s[w++] = s[i]; continue; }
+        if (i + 1 < n && s[i + 1] == '[') {
+            i += 2;
+            while (i < n && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e)) i++;
+            continue;
+        }
+        if (i + 1 < n && s[i + 1] == ']') {
+            i += 2;
+            while (i < n && s[i] != '\x07' && !(s[i] == 0x1b && i + 1 < n && s[i + 1] == '\\')) i++;
+            if (i < n && s[i] == 0x1b) i++;
+            continue;
+        }
+    }
+    return w;
+}
+
+static void tui_prelog_replay(ds4_tui *tui) {
+    if (!tui || !tui_prelog || tui_prelog_delivered) return;
+    tui_prelog_delivered = 1;
+    size_t n = 0;
+    char *buf = tui_prelog_read(&n);
+    if (!buf) return;
+    char *line = buf;
+    const char *end = buf + n;
+    while (line < end) {
+        const char *nl = memchr(line, '\n', (size_t)(end - line));
+        size_t len = nl ? (size_t)(nl - line) : (size_t)(end - line);
+        len = tui_prelog_strip(line, len);
+        for (size_t off = 0; off < len; ) {
+            size_t chunk = len - off;
+            if (chunk > 1800) chunk = 1800;
+            const char save = line[off + chunk];
+            line[off + chunk] = '\0';
+            ds4_tui_log(tui, 0, "%s", line + off);
+            line[off + chunk] = save;
+            off += chunk;
+        }
+        line = nl ? (char *)nl + 1 : (char *)end;
+    }
+    free(buf);
+}
+
+static void tui_prelog_restore(void) {
+    if (tui_prelog_out_fd >= 0) {
+        fflush(stdout);
+        dup2(tui_prelog_out_fd, STDOUT_FILENO);
+        close(tui_prelog_out_fd);
+        tui_prelog_out_fd = -1;
+    }
+    if (tui_prelog_err_fd >= 0) {
+        fflush(stderr);
+        dup2(tui_prelog_err_fd, STDERR_FILENO);
+        close(tui_prelog_err_fd);
+        tui_prelog_err_fd = -1;
+    }
+    if (tui_prelog) {
+        fclose(tui_prelog);
+        tui_prelog = NULL;
+    }
+}
+
+static void tui_prelog_atexit(void) {
+    if (!tui_prelog) return;
+    size_t n = 0;
+    char *buf = tui_prelog_delivered ? NULL : tui_prelog_read(&n);
+    tui_prelog_restore();
+    if (buf && n) {
+        ssize_t ignored = write(STDERR_FILENO, buf, n);
+        (void)ignored;
+    }
+    free(buf);
+}
+
+static void tui_prelog_begin(void) {
+    if (tui_prelog) return;
+    FILE *f = tmpfile();
+    if (!f) return;
+    fflush(stdout);
+    fflush(stderr);
+    const int out_fd = dup(STDOUT_FILENO);
+    const int err_fd = dup(STDERR_FILENO);
+    if (out_fd < 0 || err_fd < 0 ||
+        dup2(fileno(f), STDOUT_FILENO) < 0) {
+        if (out_fd >= 0) close(out_fd);
+        if (err_fd >= 0) close(err_fd);
+        fclose(f);
+        return;
+    }
+    if (dup2(fileno(f), STDERR_FILENO) < 0) {
+        dup2(out_fd, STDOUT_FILENO);
+        close(out_fd);
+        close(err_fd);
+        fclose(f);
+        return;
+    }
+    tui_prelog = f;
+    tui_prelog_out_fd = out_fd;
+    tui_prelog_err_fd = err_fd;
+    atexit(tui_prelog_atexit);
+}
+
 static int cli_tui_irq(void *ud) { (void)ud; return cli_interrupt_requested(); }
 static void cli_tui_irq_clear(void *ud) { (void)ud; cli_interrupt_clear(); }
 static bool cli_session_cancel(void *ud) { (void)ud; return cli_interrupt_requested(); }
@@ -357,6 +497,24 @@ typedef struct {
     bool use_color;
     bool finished;
 } cli_prefill_progress;
+
+static void cli_prefill_progress_cb(void *ud, const char *event,
+                                    int current, int total);
+
+/* The TUI mirrors prefill progress in its status line, so it needs the
+ * per-microbatch display events even though its stderr is a pipe (the classic
+ * REPL only wants them when it can rewrite the line in place). */
+static int cli_prefill_display_wanted(const cli_prefill_progress *p) {
+    return p != NULL && (p->use_color || g_tui != NULL);
+}
+
+static ds4_session_progress_fn cli_prefill_display_cb(cli_prefill_progress *p) {
+    return cli_prefill_display_wanted(p) ? cli_prefill_progress_cb : NULL;
+}
+
+static void *cli_prefill_display_ud(cli_prefill_progress *p) {
+    return cli_prefill_display_wanted(p) ? p : NULL;
+}
 
 static void cli_prefill_progress_cb(void *ud, const char *event, int current, int total) {
     (void)total;
@@ -657,8 +815,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     const double t_prefill0 = cli_now_sec();
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(session,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     cli_dist_busy_set(cfg, true);
     int sync_rc = ds4_session_sync(session, prompt, err, sizeof(err));
     cli_dist_busy_set(cfg, false);
@@ -890,8 +1048,8 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
     };
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(session,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     if (ds4_session_sync(session, prompt, err, sizeof(err)) != 0) {
         ds4_session_set_progress(session, NULL, NULL);
         ds4_session_set_display_progress(session, NULL, NULL);
@@ -978,8 +1136,8 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
     };
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(session,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     if (ds4_session_sync(session, prompt, err, sizeof(err)) != 0) {
         ds4_session_set_progress(session, NULL, NULL);
         ds4_session_set_display_progress(session, NULL, NULL);
@@ -1107,8 +1265,8 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
     };
     ds4_session_set_progress(live, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(live,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     if (ds4_session_sync(live, prompt, err, sizeof(err)) != 0) {
         ds4_session_set_progress(live, NULL, NULL);
         ds4_session_set_display_progress(live, NULL, NULL);
@@ -1165,8 +1323,8 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
     progress.input_tokens = prefix.len;
     ds4_session_set_progress(fresh, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(fresh,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     if (ds4_session_sync(fresh, &prefix, err, sizeof(err)) != 0) {
         ds4_session_set_progress(fresh, NULL, NULL);
         ds4_session_set_display_progress(fresh, NULL, NULL);
@@ -1606,8 +1764,8 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     };
     ds4_session_set_progress(chat->session, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(chat->session,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     cli_dist_busy_set(cfg, true);
     int rc = ds4_session_sync(chat->session, &chat->transcript,
                               err, sizeof(err));
@@ -1706,8 +1864,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     if (g_tui) ds4_tui_set_busy(g_tui, 1, "prompt processing");
     ds4_session_set_progress(chat->session, cli_prefill_progress_cb, &progress);
     ds4_session_set_display_progress(chat->session,
-                                     progress.use_color ? cli_prefill_progress_cb : NULL,
-                                     progress.use_color ? &progress : NULL);
+                                     cli_prefill_display_cb(&progress),
+                                     cli_prefill_display_ud(&progress));
     cli_dist_busy_set(cfg, true);
     int sync_rc = ds4_session_sync_multimodal(chat->session,
                                               &chat->transcript,
@@ -1869,13 +2027,24 @@ static bool cli_file_has_image_magic(const char *path) {
 }
 
 static int run_repl(ds4_engine *engine, cli_config *cfg) {
+    /* The UI draws on the real terminal: give stdout back before create so the
+     * tty check and the frames reach it. stderr stays captured until the UI has
+     * the screen, so the bytes printed during load can be replayed into it. */
+    if (tui_prelog_out_fd >= 0) {
+        fflush(stdout);
+        dup2(tui_prelog_out_fd, STDOUT_FILENO);
+        close(tui_prelog_out_fd);
+        tui_prelog_out_fd = -1;
+    }
     g_tui = cfg->tui ? ds4_tui_create() : NULL;
     if (g_tui)
         ds4_tui_set_interrupt(g_tui, cli_tui_irq, cli_tui_irq_clear, NULL);
+    tui_prelog_replay(g_tui);
 
     repl_chat chat;
     if (repl_chat_init(engine, &chat, cfg) != 0) {
         if (g_tui) { ds4_tui_destroy(g_tui); g_tui = NULL; }
+        tui_prelog_restore();
         return 1;
     }
 
@@ -2038,6 +2207,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
         cli_line_free(line);
     }
     if (g_tui) { ds4_tui_destroy(g_tui); g_tui = NULL; }
+    tui_prelog_restore();
     if (sigint_installed) sigaction(SIGINT, &old_int, NULL);
     repl_chat_free(&chat);
     return rc;
@@ -2604,6 +2774,19 @@ int main(int argc, char **argv) {
         ssize_t w = write(STDOUT_FILENO, "\033[2J\033[H", 7);
         (void)w;
     }
+    /* An interactive REPL gets the console pane; start capturing before the
+     * engine opens so load-time lines reach that pane instead of vanishing
+     * under the first frame. Headless and worker runs stay live. The tty and
+     * DS4_TUI checks mirror ds4_tui_create(): buffering output for a UI that
+     * will not appear would only delay it to exit. */
+    const char *tui_env = getenv("DS4_TUI");
+    const bool tui_env_on = !(tui_env && (tui_env[0] == '0' || !strcmp(tui_env, "off")));
+    if (cfg.tui && tui_env_on && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+        cfg.gen.prompt == NULL && !cfg.inspect &&
+        !cfg.gen.imatrix_output_path && !cfg.gen.perplexity_file_path &&
+        cfg.engine.tp.role != DS4_TP_WORKER &&
+        cfg.engine.distributed.role != DS4_DISTRIBUTED_WORKER)
+        tui_prelog_begin();
     cfg.engine.inspect_only = cfg.inspect;
     cfg.engine.first_token_test = cfg.gen.first_token_test;
     cfg.engine.metal_graph_test = cfg.gen.metal_graph_test;
@@ -2771,6 +2954,7 @@ int main(int argc, char **argv) {
     } else {
         rc = run_generation(engine, &cfg);
     }
+    tui_prelog_restore();
     if (cli_profile_dump_path) write_profile_dump();
     if (tp_leader) ds4_tp_send_stop(tp_leader);
     ds4_engine_close(engine);

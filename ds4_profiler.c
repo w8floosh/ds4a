@@ -70,6 +70,10 @@ void ds4_gpu_profiler_set_device_resident(int device_id, uint64_t dense_bytes,
                                           uint64_t expert_bytes) {
     (void)device_id; (void)dense_bytes; (void)expert_entries; (void)expert_bytes;
 }
+void ds4_gpu_profiler_set_graph_vram(int tier, const ds4_gpu_graph_vram *v) {
+    (void)tier; (void)v;
+}
+void ds4_gpu_profiler_clear_graph_vram(void) {}
 int ds4_gpu_transfer_snapshot(ds4_gpu_transfer *out, int max_tiers) {
     (void)out; (void)max_tiers;
     return 0;
@@ -520,6 +524,7 @@ static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
         ds4_prof_dev_state *s = &row[rows];
         memset(s, 0, sizeof(*s));
         s->device = (int)i;
+        s->nvml_index = (int)i;
         if (p_name) p_name(h, s->name, sizeof(s->name));
         nvml_util u = {0, 0};
         if (p_util && p_util(h, &u) == 0) s->util_pct = u.gpu;
@@ -979,6 +984,97 @@ int ds4_profiler_event_snapshot(ds4_prof_event *out, int max) {
         out[n++] = g_events[(start + i) % DS4_PEV_RING];
     UNLOCK();
     return n;
+}
+
+int ds4_profiler_nvml_index(int cuda_index) {
+    static int map[DS4_PEV_DEV_MAX];
+    static int mapped;
+    if (!mapped) {
+        for (int i = 0; i < (int)DS4_PEV_DEV_MAX; i++) map[i] = -1;
+        ds4_prof_dev_state s[DS4_PEV_DEV_MAX];
+        int n = 0;
+        dev_state_sample(s, &n);
+        for (int i = 0; i < n; i++) {
+            const int d = s[i].device;
+            if (d >= 0 && d < (int)DS4_PEV_DEV_MAX)
+                map[d] = s[i].nvml_index;
+        }
+        mapped = 1;
+    }
+    if (cuda_index < 0 || cuda_index >= (int)DS4_PEV_DEV_MAX) return -1;
+    return map[cuda_index];
+}
+
+uint64_t ds4_profiler_external_vram(int cuda_index) {
+    typedef struct {
+        unsigned int pid;
+        unsigned long long used;
+        unsigned int gpu_instance;
+        unsigned int compute_instance;
+    } nvml_proc;
+    typedef int (*procs_fn)(void *, unsigned int *, nvml_proc *);
+    static int tried;
+    static void *lib;
+    static int (*p_init)(void);
+    static int (*p_handle)(unsigned, void **);
+    static procs_fn p_graphics, p_compute;
+    if (!tried) {
+        tried = 1;
+        lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+        if (lib) {
+            *(void **)(&p_init) = dlsym(lib, "nvmlInit_v2");
+            *(void **)(&p_handle) =
+                dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
+            *(void **)(&p_graphics) =
+                dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v2");
+            *(void **)(&p_compute) =
+                dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v2");
+            if (!p_graphics)
+                *(void **)(&p_graphics) =
+                    dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v1");
+            if (!p_compute)
+                *(void **)(&p_compute) =
+                    dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v1");
+        }
+    }
+    const int ni = ds4_profiler_nvml_index(cuda_index);
+    if (!lib || !p_init || !p_handle || !p_graphics || ni < 0 ||
+        p_init() != 0)
+        return 0;
+    void *h = NULL;
+    if (p_handle((unsigned)ni, &h) != 0 || !h) return 0;
+    nvml_proc proc[128];
+    unsigned int pid[128];
+    unsigned long long bytes[128];
+    int np = 0;
+    const int self = (int)getpid();
+    for (int pass = 0; pass < 2; pass++) {
+        procs_fn fn = pass == 0 ? p_graphics : p_compute;
+        if (!fn) continue;
+        unsigned int n = (unsigned int)(sizeof(proc) / sizeof(proc[0]));
+        if (fn(h, &n, proc) != 0) continue;
+        if (n > (unsigned int)(sizeof(proc) / sizeof(proc[0])))
+            n = (unsigned int)(sizeof(proc) / sizeof(proc[0]));
+        for (unsigned int i = 0; i < n; i++) {
+            if ((int)proc[i].pid == self || proc[i].used == 0 ||
+                proc[i].used > (1ull << 48))
+                continue;
+            int seen = -1;
+            for (int k = 0; k < np; k++)
+                if (pid[k] == proc[i].pid) { seen = k; break; }
+            if (seen >= 0) {
+                if (proc[i].used > bytes[seen]) bytes[seen] = proc[i].used;
+                continue;
+            }
+            if (np >= (int)(sizeof(pid) / sizeof(pid[0]))) continue;
+            pid[np] = proc[i].pid;
+            bytes[np] = proc[i].used;
+            np++;
+        }
+    }
+    uint64_t sum = 0;
+    for (int i = 0; i < np; i++) sum += bytes[i];
+    return sum;
 }
 
 int ds4_profiler_dev_state_snapshot(ds4_prof_dev_state *out, int max) {
@@ -1648,26 +1744,23 @@ static const char *dump_src_name(unsigned src) {
 }
 
 void ds4_profiler_format_bytes(char *out, size_t cap, uint64_t bytes) {
-    static const char *unit[] = { "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
     if (!out || cap == 0) return;
-    double v = (double)bytes;
-    int u = 0;
-    while (v >= 1024.0 && u < 5) { v /= 1024.0; u++; }
-    if (u == 0) {
-        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
-        return;
-    }
-    char frac[16];
+    /* Two binary units only: GiB for device-scale numbers, MiB for
+     * everything below. KB/MB decimal units invited confusion with the
+     * GiB figures the engine allocates and with NVML's mixture of both. */
+    const double gib = 1073741824.0;
+    const double mib = 1048576.0;
+    const int giga = (double)bytes >= gib;
+    const double v = (double)bytes / (giga ? gib : mib);
+    char frac[32];
     snprintf(frac, sizeof(frac), "%.3f", v);
-    /* Trim the padding zeros so 6.750 MiB reads as 6.75 MiB; three decimals
-     * are the ceiling, not a fixed width. */
     char *dot = strchr(frac, '.');
     if (dot) {
         char *e = frac + strlen(frac) - 1;
         while (e > dot && *e == '0') *e-- = '\0';
         if (e == dot) *e = '\0';
     }
-    snprintf(out, cap, "%s %s", frac, unit[u]);
+    snprintf(out, cap, "%s %s", frac, giga ? "GiB" : "MiB");
 }
 
 static void dump_stage_meta(int id, char *key, size_t kcap,
