@@ -1565,6 +1565,7 @@ static int cuda_q4_mma_tile16_shmem_ok(int which_down);
 
 
 static void routed_moe_decode_graph_destroy_one(int logical_tier);
+static void routed_moe_owned_decode_graph_destroy_one(int logical_tier);
 
 /* =========================================================================
  * Multi-GPU plumbing (device-aware CUDA).
@@ -4643,6 +4644,7 @@ extern "C" void ds4_gpu_cleanup(void) {
         (void)cudaSetDevice(c->device_id);
         attention_decode_score_split_graph_destroy_one(i);
         routed_moe_decode_graph_destroy_one(i);
+        routed_moe_owned_decode_graph_destroy_one(i);
         if (c->boundary_event) {
             (void)cudaEventDestroy((cudaEvent_t)c->boundary_event);
             c->boundary_event = NULL;
@@ -25755,6 +25757,251 @@ static int routed_moe_decode_q4_graph_launch(
     return 1;
 }
 
+/* Owned-streaming decode graph: one graph per tier running the same four
+ * kernels the eager path below launches (x quantize, gate/up/mid LUT, mid
+ * quantize, down). Expert addressing is in-kernel through the slot-id
+ * tensor, so a replay differs from the eager pass only in kernel params --
+ * the resident window and the resolved expert pointers shift between
+ * tokens; the cache refreshes every node's params on each launch. A
+ * shape/variant change destroys and rebuilds; any CUDA failure tears the
+ * graph down so the next call falls back to the eager launches below.
+ * Launched on stream 0, like the eager launches it mirrors. */
+typedef struct {
+    cudaGraph_t     graph;
+    cudaGraphExec_t exec;
+    cudaGraphNode_t xq_node;
+    cudaGraphNode_t gate_node;
+    cudaGraphNode_t midq_node;
+    cudaGraphNode_t down_node;
+    uint32_t expert_in_dim;
+    uint32_t expert_mid_dim;
+    uint32_t out_dim;
+    bool q4k_path;
+    bool pack_fixed3;
+    bool shared_prequant;
+    bool write_aux;
+    int valid;
+} cuda_moe_owned_decode_graph_cache;
+static cuda_moe_owned_decode_graph_cache g_moe_owned_decode_graph[DS4_MAX_GPUS];
+
+static void routed_moe_owned_decode_graph_destroy_one(int logical_tier) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return;
+    cuda_moe_owned_decode_graph_cache *c =
+        &g_moe_owned_decode_graph[logical_tier];
+    if (c->exec) (void)cudaGraphExecDestroy(c->exec);
+    if (c->graph) (void)cudaGraphDestroy(c->graph);
+    memset(c, 0, sizeof(*c));
+}
+
+static int routed_moe_owned_decode_graph_launch(
+        int logical_tier,
+        bool q4k_path,
+        bool pack_fixed3,
+        bool write_aux,
+        bool shared_prequant,
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        float *down_dst,
+        cuda_block_q8_K *xq,
+        cuda_block_q8_K *midq,
+        const char *gate_w,
+        const char *up_w,
+        const char *down_w,
+        int8_t *shared_xq,
+        float *shared_scale,
+        const float *x,
+        int32_t *selected,
+        float *weights,
+        uint64_t gate_expert_bytes,
+        uint64_t gate_row_bytes,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t expert_in_dim,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        uint32_t resident_expert_base,
+        uint32_t resident_expert_count,
+        uint32_t write_aux_u,
+        float clamp) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
+    if (getenv("DS4_CUDA_NO_MOE_DECODE_GRAPH") != NULL) return 0;
+
+    cuda_moe_owned_decode_graph_cache *c =
+        &g_moe_owned_decode_graph[logical_tier];
+    const bool shape_match =
+        c->valid &&
+        c->q4k_path == q4k_path &&
+        c->pack_fixed3 == pack_fixed3 &&
+        c->shared_prequant == shared_prequant &&
+        c->write_aux == write_aux &&
+        c->expert_in_dim == expert_in_dim &&
+        c->expert_mid_dim == expert_mid_dim &&
+        c->out_dim == out_dim;
+    if (c->valid && !shape_match) {
+        routed_moe_owned_decode_graph_destroy_one(logical_tier);
+        c = &g_moe_owned_decode_graph[logical_tier];
+    }
+
+    uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
+    uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
+    uint32_t rows_1 = 1u;
+    uint32_t rows_6 = 6u;
+    /* Node arg entries bind mutable addresses (the driver copies the
+     * values out of them), so mirror the const params into plain locals. */
+    char *gate_w_m = (char *)gate_w;
+    char *up_w_m = (char *)up_w;
+    char *down_w_m = (char *)down_w;
+    float *x_m = (float *)x;
+    int8_t *shared_xq_m = shared_xq;
+    float *shared_scale_m = shared_scale;
+    dim3 xq_grid(xq_blocks, 1u, 1u);
+    dim3 gate_grid(q4k_path ? (expert_mid_dim + 7u) / 8u
+                            : (expert_mid_dim + 31u) / 32u,
+                   6u, 1u);
+    dim3 midq_grid(midq_blocks, 6u, 1u);
+    dim3 down_grid((out_dim + 31u) / 32u, pack_fixed3 ? 4u : 6u, 1u);
+    dim3 block(256, 1u, 1u);
+
+    /* Kernel arg blocks are rebuilt every call and handed to the graph as
+     * addresses of the live values: the node params bind on each launch,
+     * so token-varying values always reach the replayed kernels the same
+     * way the eager launches saw them. */
+    void *xq_shared_args[] = {
+        &xq, &shared_xq_m, &shared_scale_m, &x_m, &expert_in_dim, &rows_1,
+    };
+    void *xq_plain_args[] = { &xq, &x_m, &expert_in_dim, &rows_1 };
+    cudaKernelNodeParams xq_params;
+    memset(&xq_params, 0, sizeof(xq_params));
+    xq_params.func = (void *)(shared_prequant
+        ? (const void *)q8_K_q8_0_quantize_kernel
+        : (const void *)q8_K_quantize_kernel);
+    xq_params.gridDim = xq_grid;
+    xq_params.blockDim = block;
+    xq_params.kernelParams =
+        shared_prequant ? xq_shared_args : xq_plain_args;
+
+    void *gate_lut_args[] = {
+        &gate_out, &up_out, &mid_out, &gate_w_m, &up_w_m, &xq, &selected,
+        &weights, &gate_expert_bytes, &gate_row_bytes, &xq_blocks,
+        &expert_mid_dim, &rows_6, &resident_expert_base,
+        &resident_expert_count, &write_aux_u, &clamp,
+    };
+    void *gate_q4_args[] = {
+        &mid_out, &gate_w_m, &up_w_m, &xq, &selected, &weights,
+        &gate_expert_bytes, &gate_row_bytes, &xq_blocks,
+        &expert_mid_dim, &rows_6, &resident_expert_base,
+        &resident_expert_count, &clamp,
+    };
+    cudaKernelNodeParams gate_params;
+    memset(&gate_params, 0, sizeof(gate_params));
+    gate_params.func = (void *)(q4k_path
+        ? (const void *)moe_gate_up_mid_decode_q4K_owned_warp32_noaux_kernel
+        : (const void *)moe_gate_up_mid_decode_lut_owned_qwarp32_kernel);
+    gate_params.gridDim = gate_grid;
+    gate_params.blockDim = block;
+    gate_params.kernelParams = q4k_path ? gate_q4_args : gate_lut_args;
+
+    void *midq_args[] = {
+        &midq, &mid_out, &selected, &expert_mid_dim, &rows_6,
+        &resident_expert_base, &resident_expert_count,
+    };
+    cudaKernelNodeParams midq_params;
+    memset(&midq_params, 0, sizeof(midq_params));
+    midq_params.func = (void *)q8_K_quantize_owned_kernel;
+    midq_params.gridDim = midq_grid;
+    midq_params.blockDim = block;
+    midq_params.kernelParams = midq_args;
+
+    /* Rows not owned by this tier are left unwritten by the down kernels
+     * and stay zero from the engine's scratch; the slot sum only folds the
+     * owned range, so a replay writes the same bytes the eager pass did. */
+    void *down_args[] = {
+        &down_dst, &down_w_m, &midq, &selected, &down_expert_bytes,
+        &down_row_bytes, &midq_blocks, &out_dim,
+        &resident_expert_base, &resident_expert_count,
+    };
+    cudaKernelNodeParams down_params;
+    memset(&down_params, 0, sizeof(down_params));
+    down_params.func = (void *)
+        (q4k_path
+             ? (pack_fixed3
+                    ? (const void *)moe_down_q4K_owned_packed_qwarp32_kernel
+                    : (const void *)moe_down_q4K_owned_slots_qwarp32_kernel)
+             : (pack_fixed3
+                    ? (const void *)moe_down_owned_packed_qwarp32_kernel
+                    : (const void *)moe_down_owned_slots_qwarp32_kernel));
+    down_params.gridDim = down_grid;
+    down_params.blockDim = block;
+    down_params.kernelParams = down_args;
+
+    cudaError_t err = cudaSuccess;
+    if (!c->valid) {
+        err = cudaGraphCreate(&c->graph, 0);
+        if (err == cudaSuccess)
+            err = cudaGraphAddKernelNode(&c->xq_node, c->graph, NULL, 0,
+                                         &xq_params);
+        if (err == cudaSuccess)
+            err = cudaGraphAddKernelNode(&c->gate_node, c->graph,
+                                         &c->xq_node, 1, &gate_params);
+        if (err == cudaSuccess)
+            err = cudaGraphAddKernelNode(&c->midq_node, c->graph,
+                                         &c->gate_node, 1, &midq_params);
+        if (err == cudaSuccess)
+            err = cudaGraphAddKernelNode(&c->down_node, c->graph,
+                                         &c->midq_node, 1, &down_params);
+        if (err == cudaSuccess)
+            err = cudaGraphInstantiate(&c->exec, c->graph, NULL, NULL, 0);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            routed_moe_owned_decode_graph_destroy_one(logical_tier);
+            return 0;   /* next call takes the eager path */
+        }
+        c->expert_in_dim = expert_in_dim;
+        c->expert_mid_dim = expert_mid_dim;
+        c->out_dim = out_dim;
+        c->q4k_path = q4k_path;
+        c->pack_fixed3 = pack_fixed3;
+        c->shared_prequant = shared_prequant;
+        c->write_aux = write_aux;
+        c->valid = 1;
+        static bool g_moe_owned_graph_logged;
+        if (!g_moe_owned_graph_logged) {
+            g_moe_owned_graph_logged = true;
+            fprintf(stderr, "ds4: owned routed MoE decode graph captured "
+                            "(4 kernels, ~2 KiB exec); per-token cost is "
+                            "four param updates + one replay launch\n");
+        }
+    } else {
+        /* Refresh every node before replay: the resident window and the
+         * resolved weight pointers legitimately change between tokens. */
+        err = cudaGraphExecKernelNodeSetParams(c->exec, c->xq_node,
+                                               &xq_params);
+        if (err == cudaSuccess)
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->gate_node,
+                                                   &gate_params);
+        if (err == cudaSuccess)
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->midq_node,
+                                                   &midq_params);
+        if (err == cudaSuccess)
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->down_node,
+                                                   &down_params);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            routed_moe_owned_decode_graph_destroy_one(logical_tier);
+            return 0;   /* rebuild next call */
+        }
+    }
+
+    err = cudaGraphLaunch(c->exec, 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        routed_moe_owned_decode_graph_destroy_one(logical_tier);
+        return 0;
+    }
+    return 1;
+}
+
 /* Q4_K prefill (n_tokens > 1) down kernel. Mirrors moe_down_qwarp32_kernel
  * geometry exactly; only the weight block type and dot helper differ. The
  * pair = blockIdx.y indexing means the same grid shape (out_dim/32, n_tokens*n_expert)
@@ -29068,6 +29315,35 @@ extern "C" int ds4_gpu_routed_moe_one_owned_tensor(
     float *down_dst = (float *)(down_output ? down_output->ptr : down->ptr);
     cuda_block_q8_K *xq = (cuda_block_q8_K *)down->ptr;
     cuda_block_q8_K *midq = (cuda_block_q8_K *)gate->ptr;
+
+    /* Graph fast path: replay the owned kernel chain from a cached graph.
+     * Every kernel touches token data only through token-stable buffers
+     * (x, the slot-id/weights tensors, the per-layer scratch), so the
+     * replay is the eager pass byte for byte; any failure here falls
+     * through to the identical eager launches below. */
+    {
+        int8_t *shared_xq = NULL;
+        float *shared_scale = NULL;
+        if (shared_prequant) {
+            shared_xq = (int8_t *)shared_prequant->ptr;
+            shared_scale = (float *)((char *)shared_prequant->ptr +
+                                     shared_scale_offset);
+        }
+        if (routed_moe_owned_decode_graph_launch(
+                logical_tier, q4k_path, pack_fixed3, write_aux,
+                shared_prequant != NULL,
+                (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr,
+                down_dst, xq, midq, gate_w, up_w, down_w,
+                shared_xq, shared_scale, (float *)x->ptr,
+                (int32_t *)selected->ptr, (float *)weights->ptr,
+                gate_expert_bytes, gate_row_bytes,
+                down_expert_bytes, down_row_bytes,
+                expert_in_dim, expert_mid_dim, out_dim,
+                resident_expert_base, resident_expert_count,
+                write_aux ? 1u : 0u, clamp) == 1) {
+            return 1;
+        }
+    }
 
     dim3 xq_grid(xq_blocks, 1, 1);
     if (shared_prequant) {
