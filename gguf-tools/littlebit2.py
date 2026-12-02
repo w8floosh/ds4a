@@ -70,7 +70,15 @@ def block_power_factors(W, rank, oversample=48, iters=4, seed=0):
     U, _ = np.linalg.qr(U)
     V = Q @ Y                                 # din x r
     V, _ = np.linalg.qr(V)
-    return U, np.sqrt(S), V
+    # QR mixes columns, and on a flat spectrum eigh leakage breaks the
+    # per-column (u_i, v_i) pairing, scrambling sum sigma_i u_i v_i^T.
+    # Re-align through the small cross-Gram M = U^T W V: its SVD gives
+    # exact pairs and exact singular values in one r x r step.
+    M = U.T @ (W @ V)
+    P, S, Qt = np.linalg.svd(M)
+    U = U @ P
+    V = V @ Qt.T
+    return U, np.sqrt(np.clip(S, 0.0, None)), V
 
 
 def joint_itq(U, V, iters=50, seed=0):

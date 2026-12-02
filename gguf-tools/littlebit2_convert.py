@@ -69,9 +69,22 @@ def factorize_torch(W, rank, dev, oversample=OVERSAMPLE, itq_iters=ITQ_ITERS):
         Y = Y.flip(1)[:, :rank]
         U = torch.linalg.qr(AQ @ Y)[0]
         V = torch.linalg.qr(Q @ Y)[0]
-        # symmetric magnitude split: spectrum lives in the factors
-        U = U * S.sqrt()
-        V = V * S.sqrt()
+        # Re-align the Ritz pairs: QR mixes columns, and on a flat spectrum
+        # the eigh leakage breaks the per-column (u_i, v_i) pairing, turning
+        # sum sigma_i u_i v_i^T into a scrambled operator. Re-project through
+        # the small cross-Gram M = U^T W V: its SVD gives exact pairs and
+        # exact singular values in one r x r step.
+        M = U.T @ (W @ V)
+        P, sig, Qt = torch.linalg.svd(M)
+        U = U @ P
+        V = V @ Qt.T
+        S = sig.clamp_min(0)
+        # Symmetric magnitude split: spectrum lives in the factors.
+        # S here are true singular values sigma, so each factor takes
+        # sigma^{1/2} and the product per component is sigma.
+        Sroot = S.sqrt()
+        U = U * Sroot
+        V = V * Sroot
         # Joint-ITQ over [U; V]
         Zcat = torch.cat([U, V], 0)
         R, _ = torch.linalg.qr(torch.as_tensor(
