@@ -1,16 +1,25 @@
 # LittleBit-2 in ds4 — work plan
 
-> **STATUS: prior "flat-spectrum finding" RETRACTED (2026-12-02).** It was
-> measured on `crusoeai/DeepSeek-V4-Flash-BF16`, which turned out to be a
-> dequantized FP4/MXFP4 re-upload stored as bf16 (evidence: exactly the E2M1
-> level grid {0.25,0.5,0.75,1,1.5,2,3,4,6}x2^-8 across a 500k-value sample,
-> 21 distinct values). The measured flatness was 4-bit quantization noise, not
-> the model. Conversion is proceeding from the official
-> `deepseek-ai/DeepSeek-V4-Flash-0731` FP8 release (155.4 GiB, the engine's
-> 0731 build). FP8 E4M3 has ~4 mantissa bits — negligible spectral distortion
-> vs bf16 — and is the highest-fidelity source DeepSeek ships. Spectrum
-> measurement to be re-run on the FP8 shards as they land; phases 2-6 resume
-> after that measurement.
+> **STATUS: UNVIABLE FOR V4 FLASH — CONFIRMED ON OFFICIAL WEIGHTS (2026-12-02).**
+> The official `deepseek-ai/DeepSeek-V4-Flash-0731` release ships routed experts
+> ONLY as MXFP4 (I8-packed E2M1 + E8M0 per-32-block scales; no full-precision
+> expert weights exist publicly). Dequantized official experts measure exactly
+> the flat spectrum the (since-deleted) crusoeai "BF16" mirror showed
+> (sigma24/sigma1 = 0.549, energy@rank352 = 48.8%, gamma = -0.19): the mirror
+> was a faithful dequant, not a distortion. Attention projections, shipped in
+> true FP8 E4M3, are ALSO flat (gamma = -0.14, energy@352 = 54.1%): flatness
+> is a property of the training, not of storage precision. FP4/FP8 quantization
+> noise cannot explain the tail (rel-MSE of the formats is 5-8% / <1%, vs a
+> measured 46-51% energy beyond rank 352). Verdict: the sub-1-bit low-rank
+> binary scheme is mathematically unviable for every measured matrix class of
+> this model, on the best source that exists. The converter (gguf-tools/
+> littlebit2.py, selftest-passing) and the packed-slab format remain valid,
+> model-agnostic assets for genuinely heavy-tailed models (dense Llama/Qwen/
+> Gemma per the paper).
+
+Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
+2603.00042) in the ds4 inference engine. This document is the working plan;
+implementation notes live beside the code.
 
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
