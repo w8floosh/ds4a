@@ -1,8 +1,40 @@
 # LittleBit-2 in ds4 — work plan
 
+> **STATUS: BLOCKED BY FINDING (2026-12-02).** Exact SVD measurement of the
+> V4 Flash weights shows flat spectra — the paper's heavy-tail premise does not
+> hold for this model. See "Spectrum finding" below. Phases 2-6 are on hold
+> pending a direction decision.
+
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
 implementation notes live beside the code.
+
+## Spectrum finding (measured, exact SVD, bf16 weights)
+
+LittleBit-2 needs sigma_k ~ k^-gamma with gamma >= ~0.36 (break-even): the tail
+must decay fast enough that a rank-r binary factorization beats a small-rank
+float one. Measured on the actual V4 Flash weights:
+
+| tensor | sigma24/sigma1 | energy at rank 352 | rank for 95% energy |
+|---|---|---|---|
+| layer 0 routed expert w1  | 0.856 | 42.9% | - |
+| layer 15 routed expert w1 | 0.549 | 48.9% | ~1536 (2.28 bpp) |
+| layer 30 routed expert w1 | 0.373 | 39.0% | - |
+| layer 15 shared expert w1 | 0.426 | 59.8% | - |
+| layer 15 attn wq_a        | 0.634 | 53.8% | - |
+| layer 15 attn wo_b        | 0.828 | 29.4% | - |
+
+Implied gamma on the top-24 singular values: -0.06 to -0.24 (flat), vs the
+paper's Llama-2/3 weight spectra. Consequence: rank 352 (0.54 bpp) discards
+50-70% of the energy; the 6-expert micro-benchmark (misc/lb2_bench6.py) yields
+FFN outputs ~86x farther from the dense reference than the dense output norm —
+unusable, and unrecoverable by QAT because the truncation error (rank, not
+signs) is the bottleneck. Reaching 95% energy needs rank ~1536 = 2.28 bpp:
+worse than the existing IQ2_XXS at 2.06 bpp.
+
+The paper's models are dense Llama-2/3 and Gemma-3; V4 Flash experts are
+fine-grained (2048) and apparently trained to a flat spectrum. Verdict: the
+sub-1-bit scheme is mathematically unsound for THIS model's routed experts.
 
 ## Why this model
 
