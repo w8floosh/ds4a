@@ -1,15 +1,26 @@
 # LittleBit-2 in ds4 — work plan
 
-> **STATUS: BLOCKED BY FINDING (2026-12-02).** Exact SVD measurement of the
-> V4 Flash weights shows flat spectra — the paper's heavy-tail premise does not
-> hold for this model. See "Spectrum finding" below. Phases 2-6 are on hold
-> pending a direction decision.
+> **STATUS: prior "flat-spectrum finding" RETRACTED (2026-12-02).** It was
+> measured on `crusoeai/DeepSeek-V4-Flash-BF16`, which turned out to be a
+> dequantized FP4/MXFP4 re-upload stored as bf16 (evidence: exactly the E2M1
+> level grid {0.25,0.5,0.75,1,1.5,2,3,4,6}x2^-8 across a 500k-value sample,
+> 21 distinct values). The measured flatness was 4-bit quantization noise, not
+> the model. Conversion is proceeding from the official
+> `deepseek-ai/DeepSeek-V4-Flash-0731` FP8 release (155.4 GiB, the engine's
+> 0731 build). FP8 E4M3 has ~4 mantissa bits — negligible spectral distortion
+> vs bf16 — and is the highest-fidelity source DeepSeek ships. Spectrum
+> measurement to be re-run on the FP8 shards as they land; phases 2-6 resume
+> after that measurement.
 
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
 implementation notes live beside the code.
 
 ## Spectrum finding (measured, exact SVD, bf16 weights)
+
+> **RETRACTED** — see status above; the "bf16" source was an FP4 re-upload.
+> Kept below for the record of what was measured and why it looked decisive;
+> numbers to be re-derived on the official FP8 weights.
 
 LittleBit-2 needs sigma_k ~ k^-gamma with gamma >= ~0.36 (break-even): the tail
 must decay fast enough that a rank-r binary factorization beats a small-rank
