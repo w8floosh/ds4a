@@ -11,11 +11,22 @@
 > quantization, which no sub-1-bit method can pass.
 > Conversion source constraint stands: official V4 Flash experts exist ONLY
 > as MXFP4 (I8-packed E2M1 + E8M0/32); the crusoeai "BF16" was its dequant.
-> Converter fix: optimal per-path residual projection (beta folded into l)
-> took the real-matrix PTQ-init recon from 2.26 to 0.999 (intrinsic floor
-> 0.71; the gap is what QAT trains away). 6-expert benchmark on official
-> weights: LB2 parity/slightly-faster at batch 1 with naive GEMV, 7.9x
-> smaller slab than MXFP4, deviation 1.0 (expected pre-QAT).
+> Converter fixes (027c7f8, found by the layer-local quality probe): the torch
+> port scaled both factors by the Gram eigenvalue sqrt (product sigma^2), and
+> the QR of the Ritz bases scrambled the per-column (u_i, v_i) pairing on
+> flat spectra, so real-matrix recon was garbage (~1.0, cos ~0) while the
+> synthetic selftest passed. Fix: re-align pairs via the small cross-Gram
+> M = U^T W V (SVD r x r), scale each factor by sqrt(sigma). Real layer-7
+> gate_proj at r=804: rel 1.000 -> 0.776 vs float floor ~0.66-0.70.
+> Layer-local probe (unit-RMS synthetic inputs, full SwiGLU flow, 2026-12-02):
+> V4 Flash l15/l30 rel 0.961/0.976 cos 0.275/0.214; Llama-2 l7/l15 rel
+> 0.992/0.994 cos 0.126/0.113 -- the paper's flagship measures the same or
+> worse damage than V4 Flash at the same bpp, so V4 is within the normal
+> pre-QAT class of the method. Span energies must be measured by direct
+> matmul ||WQ||^2/||W||^2: svd_lowrank S-values overstate top-k capture
+> (0.803 claimed vs 0.62 actual). 6-expert benchmark on official weights:
+> LB2 parity/slightly-faster at batch 1 with naive GEMV, 7.9x smaller slab
+> than MXFP4.
 
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
