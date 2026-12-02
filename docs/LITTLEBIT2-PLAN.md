@@ -1,6 +1,20 @@
 # LittleBit-2 in ds4 — work plan
 
-> **STATUS: VIABLE WITH QAT — METHODOLOGY RECALIBRATED (2026-12-02).**
+> **STATUS: VIABLE ONLY WITH QAT — PTQ-INIT UNUSABLE END-TO-END (2026-12-02).**
+> End-to-end PPL probe on the paper's own flagship (Llama-2-7B, WikiText-2
+> raw test, 131k tokens, dense fp32 CPU baseline PPL 6.1826): replacing ALL
+> 32 MLPs with LB2 rank-804 (0.55 bpp) gives PPL 40,775 (x6,595 collapse).
+> Depth curve is NON-MONOTONE (8/32: PPL 10.5k, 16/32: PPL 6.4k, 32/32:
+> 40.8k) -- mixed stacks feed out-of-distribution residuals into the
+> remaining dense layers (quantization incoherence), so partial replacement
+> is not a gradual option; the paper's published quality (PPL ~2x) is
+> POST-QAT and the init-to-post gap is the QAT workload. Weight recon mean
+> 0.7916 over 96 matrices vs truncation floor 0.6228 (top-804 = 61.2% of
+> energy, exact f64 SVD). LB2 MLP output norm is 0.21-0.30x dense through
+> SwiGLU: the beta projection is fit in matrix space, not through the
+> activation -- activation-aware calibration (what the paper does) is the
+> concrete init-improvement lead. LB2 forward is 1.27x faster than dense
+> even on CPU; speed is not the issue, quality is.
 > Control measurement on the paper's own flagship (Llama-2-7B, official
 > ungated mirror, FP16) and on Qwen2.5-7B-Instruct (BF16) shows FLAT spectra
 > too (gamma -0.05..-0.39, energy at the 0.55bpp rank 41-61%). Flat spectra
@@ -28,9 +42,32 @@
 > LB2 parity/slightly-faster at batch 1 with naive GEMV, 7.9x smaller slab
 > than MXFP4.
 
-Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
-2603.00042) in the ds4 inference engine. This document is the working plan;
-implementation notes live beside the code.
+## End-to-end PTQ verdict (Llama-2-7B probe, 2026-12-02)
+
+Measured with the fixed converter (misc/lb2_ppl_llama2.py; slabs+journals in
+/store/nvme1n1p2/ds4-gguf/lb2-llama2/):
+
+| replaced MLPs | PPL | ratio |
+|---|---|---|
+| baseline dense fp32 | 6.18 | 1.0x |
+| 8/32 | 10,481 | x1,695 |
+| 16/32 | 6,355 | x1,028 |
+| 32/32 | 40,775 | x6,595 |
+
+Two scaling bugs in the first factorize_torch (Gram-eigenvalue sqrt applied
+to both factors -> product sigma^2; QR of Ritz bases scrambling the
+(u_i, v_i) pairing on flat spectra) are fixed via cross-Gram realignment
+M = U^T W V + sqrt(sigma) split (027c7f8); svd_lowrank S-values overstate
+top-k capture (0.803 claimed vs 0.62 actual span) -- measure span energies
+by direct matmul. Implications: (1) sub-1-bit LittleBit-2 requires the
+paper's QAT, which is the whole cost of the 26 GB target; (2) a ~2 bpp LB2
+variant has a binary noise floor (~0.34 rel) comparable to MXFP4's own
+error (~0.28), so it buys at most ~2x expert size with no quality
+headroom -- unattractive; (3) mixed precision (exact top-k singular
+triplets stored in fp16 inside each expert slab) is the quality lever that
+attacks the truncation term directly; (4) activation-aware beta calibration
+fit through SwiGLU, not matrix space, is the init-improvement lead
+(0.21-0.30x output norm shrinkage is the visible symptom).
 
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
