@@ -56,6 +56,38 @@ Historical PRO Q2 measurements on the M3 Ultra are retained in this chart:
 
 ![PRO Q2 on M3 Ultra](../speed-bench/pro_model_m3_ultra_ts.svg)
 
+## Nsight Systems decode profiling
+
+To see where the milliseconds of each generated token go, run the engine
+under Nsight Systems with per-token decode markers. With `DS4_CUDA_NVTX=1`
+the decode loop pushes one NVTX range per generated token; on the nsys
+timeline every CUDA kernel inside a span belongs to that token, and the MMQ
+prefill quantization stages (`cuda/mmq/`) report their own ranges under the
+same switch.
+
+```sh
+DS4_CUDA_NVTX=1 nsys profile -o ds4-decode -t cuda,nvtx --sample=none \
+    ./ds4 -m ds4flash.gguf -c 96000 -t 8 --prefill-chunk 1024 \
+    --gpu-devices 0,1 --ssd-streaming --expert-arena 52GB \
+    --expert-arena-preload 52GB --nothink -n 64 -p "Summarize your options."
+```
+
+`-n` bounds the token count so the capture stays small; a full agent
+session produces one range per token and grows linearly. On the timeline,
+open `nsys-ui ds4-decode.nsys-rep` and read the gold `decode pos=N` rows in
+the NVTX lane — one row per generated token, payload `ullValue` = token id.
+To extract the numbers instead of looking at the timeline:
+
+```sh
+nsys stats --report nvtx_pushpop_trace --format csv ds4-decode.nsys-rep \
+  > ds4-decode-tokens.csv
+```
+
+Each row there is one decoded token with its wall duration; `cuda_gpu_trace`
+in the same report lists the kernels nested under it. Correlate a slow span
+with its kernels, not with a histogram: decode cost moves with which experts
+the router picks for that token.
+
 ## What to compare next
 
 - For SSD streaming, record the effective cache and distinguish cold startup

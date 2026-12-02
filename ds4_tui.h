@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <signal.h>
+#include "ds4_profiler.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,10 +75,13 @@ void ds4_tui_set_interrupt(ds4_tui *t,
                            int (*requested)(void *), void (*clear)(void *),
                            void *ud);
 
-/* Enable records/stage capture (default on) and optionally a synthetic feed
- * for smoke tests. DS4_TUI_FAKE=1 in the environment enables the feed. */
-void ds4_tui_set_granular(ds4_tui *t, int on);
-int  ds4_tui_granular(const ds4_tui *t);
+/* Profile level for the profiler pane: basic (rates only), advanced (full
+ * records without stage syncs), verbose (adds per-stage boundaries). The
+ * cycle key 'p' in the profiler walks basic -> advanced -> verbose.
+ * DS4_TUI_FAKE=1 in the environment enables a synthetic record feed for
+ * smoke tests without the engine. */
+void ds4_tui_set_profile(ds4_tui *t, ds4_prof_profile_level lv);
+ds4_prof_profile_level ds4_tui_get_profile(const ds4_tui *t);
 
 /* Breakpoint mode: when enabled, ds4_tui_breakpoint() freezes the engine at
  * the current token/chunk boundary and keeps the UI live so the developer can

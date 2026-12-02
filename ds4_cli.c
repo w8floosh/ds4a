@@ -105,6 +105,10 @@ typedef struct {
      * Resolved post-parse via parse_gpu_vram_arg(). */
     const char *gpu_vram_arg;
     const char *gpu_devices_arg;
+    /* Opt-in for peer access (--p2p). The engine's validated peer paths —
+     * dense relocation, cross-tier expert pool, peer staging — engage only
+     * with this set; a slower-than-host-RAM link gains nothing from them. */
+    int p2p;
     /* optimizations.md §11.3 role/placement overrides. */
     ds4_gpu_roles_config roles;
     /* Interactive terminal UI. Auto-on when both ends are terminals. */
@@ -2445,6 +2449,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.quality = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--p2p")) {
+            c.p2p = 1;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -2542,6 +2548,19 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--profile-dump")) {
             cli_profile_dump_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--profile-level")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "basic")) {
+                ds4_profiler_set_profile(DS4_PROF_PROFILE_BASIC);
+            } else if (!strcmp(v, "advanced")) {
+                ds4_profiler_set_profile(DS4_PROF_PROFILE_ADVANCED);
+            } else if (!strcmp(v, "verbose")) {
+                ds4_profiler_set_profile(DS4_PROF_PROFILE_VERBOSE);
+            } else {
+                fprintf(stderr,
+                        "ds4: --profile-level expects basic, advanced, or verbose\n");
+                exit(2);
+            }
         } else if (!strcmp(arg, "--profile-capture")) {
             cli_profile_capture = 1;
         } else if (!strcmp(arg, "--profile-records")) {
@@ -2806,6 +2825,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         cfg.engine.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
+        gpu_cfg.enable_p2p = cfg.p2p;
         if (skip_cuda) {
             if (ds4_engine_open(&engine, &cfg.engine) != 0) {
                 ds4_dist_options_free(cfg.dist);

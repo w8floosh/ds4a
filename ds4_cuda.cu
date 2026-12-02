@@ -141,6 +141,7 @@ static int g_cuda_exact_score_split_vec4_plain;
 static int g_cuda_exact_score_split_dim2;
 static int g_cuda_exact_score_split_fuse_inv_rope;
 static int g_cuda_moe_decode_graph;
+static int g_cuda_moe_iq2_decode_graph;
 static int g_current_logical_tier = -1;
 
 /* Compute events for whichever GPU tier the call runs on: the device comes
@@ -366,6 +367,18 @@ typedef struct {
     uint64_t  stat_evictions;
     uint64_t  stat_streak_blocked;
     uint64_t  stat_idle_evictions;
+    uint64_t  stat_ladder_refused; /* admissions refused: no idle-1+ victim  */
+    uint64_t  stat_evict_idle1;   /* evicted victims idle 1 token             */
+    uint64_t  stat_evict_idle2;   /* evicted victims idle 2 tokens            */
+    uint64_t  stat_evict_idle3;   /* evicted victims idle 3+ tokens           */
+    uint64_t  stat_demoted;       /* slots the 3-idle janitor released        */
+    uint64_t  stat_demote_copies; /* fast-tier evictions demoted by D2D copy  */
+    /* Slots released by the 3-idle janitor, per tier. Admissions reuse them
+     * before bumping the tier extent or running the victim ladder, so the
+     * demoted capacity absorbs the promote traffic without displacing any
+     * young expert. Empty slots inside the extent are -1 in slot_layer. */
+    int32_t  *tier_free[DS4_MAX_GPUS];
+    uint32_t  tier_free_n[DS4_MAX_GPUS];
     uint64_t pass;                /* current forward-pass index */
     int      policy;              /* 0 = LRU, 1 = least-stale */
     uint64_t stat_lookups;        /* distinct selected experts asked of the pool */
@@ -378,6 +391,10 @@ static uint64_t g_expert_pool_bytes;      /* explicit byte budget, 0 = unused */
 static int      g_expert_pool_env_read;
 static int      g_expert_pool_auto;       /* env selected auto sizing */
 static int      g_expert_pool_cooldown;   /* dropped by OOM, waiting to re-arm */
+/* Set when an OOM relief had to retire the shared staging region: the open
+ * path then rebuilds it at the staging prefix only, so the dense arena that
+ * triggered the relief keeps the room for the rest of the session. */
+static int      g_expert_region_relief_latch;
 static uint64_t g_expert_pool_tokens;     /* monotonic decode-token counter */
 static uint64_t g_expert_pool_drop_tokens;
 /* --expert-pool-size: VRAM budget for expert slots, per GPU tier, resolved by
@@ -404,6 +421,13 @@ static void cuda_expert_pool_publish_stats(void);
 static void cuda_expert_pool_log_batch(void);
 static int  cuda_expert_pool_preload_hotlist(void);
 static void cuda_prof_dump_at_exit(void);
+static int32_t cuda_expert_pool_pop_free(int tier);
+static void cuda_expert_pool_demote_pass(void);
+static int32_t cuda_expert_pool_pick_victim_tier(uint32_t cur_layer, int tier);
+static int  cuda_expert_pool_copy(int src_tier, const void *src,
+                                  int dst_tier, void *dst, uint64_t bytes);
+static uint32_t cuda_expert_pool_slot_local(const cuda_expert_pool *p,
+                                            int32_t slot);
 extern "C" void ds4_gpu_host_arena_admission_arm(void);
 
 static void cuda_expert_pool_release(void) {
@@ -435,11 +459,18 @@ static void cuda_expert_pool_release(void) {
                 (unsigned long long)p->stat_lookups);
         fprintf(stderr,
                 "ds4: CUDA expert pool cascade: %llu admissions, %llu evictions "
-                "(%llu idle-demoted), %llu deferred first sightings\n",
+                "(3-idle %llu, 2-idle %llu, 1-idle %llu), %llu demoted "
+                "(3-idle janitor), %llu demoted by peer copy, %llu deferred "
+                "first sightings, %llu refused (no ladder victim)\n",
                 (unsigned long long)p->stat_admissions,
                 (unsigned long long)p->stat_evictions,
-                (unsigned long long)p->stat_idle_evictions,
-                (unsigned long long)p->stat_streak_blocked);
+                (unsigned long long)p->stat_evict_idle3,
+                (unsigned long long)p->stat_evict_idle2,
+                (unsigned long long)p->stat_evict_idle1,
+                (unsigned long long)p->stat_demoted,
+                (unsigned long long)p->stat_demote_copies,
+                (unsigned long long)p->stat_streak_blocked,
+                (unsigned long long)p->stat_ladder_refused);
     }
     /* DS4_PROF_DUMP=1: print the same device rows the TUI memory pane
      * renders, plus the RAM tier's own counters. Diagnostic switch for the
@@ -463,6 +494,7 @@ static void cuda_expert_pool_release(void) {
         (void)cudaFree(p->base[t]);
     }
     (void)cudaSetDevice(0);
+    for (int t = 0; t < DS4_MAX_GPUS; t++) free(p->tier_free[t]);
     free(p->expert_to_slot);
     free(p->slot_layer);
     free(p->slot_expert);
@@ -634,6 +666,8 @@ static uint64_t cuda_vram_room(uint64_t free_bytes) {
     return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
 }
 
+extern "C" uint64_t ds4_gpu_reloc_dense_decode_bytes(void);
+
 static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
     size_t free_bytes = 0, total_bytes = 0;
     if (per_expert_bytes == 0 ||
@@ -649,6 +683,11 @@ static uint32_t cuda_expert_pool_auto_cap(uint64_t per_expert_bytes) {
     if (reserve > (768ull << 20)) reserve = 768ull << 20;
     const uint64_t floor_bytes = ds4_gpu_vram_headroom_bytes();
     if (reserve < floor_bytes) reserve = floor_bytes;
+    /* The decode phase re-copies the relocated lm-head onto this device
+     * after any prefill-phase free figure was taken; the pool must not
+     * claim the slots that copy needs to exist. */
+    const uint64_t reloc_decode = ds4_gpu_reloc_dense_decode_bytes();
+    if (reserve < reloc_decode) reserve = reloc_decode + floor_bytes;
     uint64_t budget = free_bytes > reserve ? (uint64_t)free_bytes - reserve : 0;
     budget -= budget / 10u;
     uint64_t slots = budget / per_expert_bytes;
@@ -791,6 +830,8 @@ static uint32_t cuda_expert_pool_alloc_tier(cuda_expert_pool *p, int t,
     return 0;
 }
 
+static bool cuda_pool_peer_tier_reads_fast(int tier);
+
 static int cuda_expert_pool_ensure(uint32_t n_total_expert,
                                    uint64_t gate_bytes,
                                    uint64_t down_bytes,
@@ -844,6 +885,21 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
     const uint64_t per_expert = gate_bytes * 2u + down_bytes;
     const uint32_t key_count = DS4_CUDA_EXPERT_POOL_MAX_LAYERS * n_total_expert;
     const int want_tiers = cuda_expert_pool_tier_count();
+    /* Per-pass working set for the fast-tier floor: one pass demands six
+     * experts per routed layer. The hotlist seeds carry the routed layer
+     * span, so its max layer is the layer count the pool must be able to
+     * hold (0 → unknown, no floor). A tier below the working set churns its
+     * own current pass; a tier above may spill the walk-ahead pairs that
+     * survive until their layer runs. */
+    uint32_t pass_layers = 0;
+    if (g_stream_handover.valid) {
+        for (uint32_t i = 0; i < g_stream_handover.seed_count; i++) {
+            if (g_stream_handover.seed_layer[i] > (int32_t)pass_layers)
+                pass_layers = (uint32_t)g_stream_handover.seed_layer[i];
+        }
+        if (pass_layers != 0) pass_layers += 1u;
+    }
+    const uint32_t pass_set = 6u * pass_layers;
     /* Every tier gets a pool, the compute device included. The old policy
      * starved the primary deliberately (dense weights, prefill staging); the
      * measured result was that the best card never held routed experts at all,
@@ -870,8 +926,21 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
         const int dev = t < g_n_gpus ? g_gpu[t].device_id : t;
         if (skip_primary && t == 0) continue;
         /* Tiers past the primary must reach it over a validated peer path;
-         * there is no host-bounce fallback in the hot decode loop. */
-        if (t > 0 && !g_gpu_peer_ok[t][0]) continue;
+         * there is no host-bounce fallback in the hot decode loop. They must
+         * also read into the compute tier faster than host RAM does — a
+         * slower peer link only buys a more expensive miss. */
+        if ((t > 0 && !g_gpu_peer_ok[t][0]) ||
+            !cuda_pool_peer_tier_reads_fast(t)) {
+            if (t > 0)
+                fprintf(stderr,
+                        "ds4: CUDA expert pool: tier %d (dev %d) link %.2f "
+                        "GB/s is slower than tier 0's host-RAM ingress "
+                        "(%.2f GB/s); pool stays tier-0 only\n",
+                        t, dev,
+                        (double)ds4_gpu_pcie_peak_bps(t) / 1e9,
+                        (double)ds4_gpu_pcie_peak_bps(0) / 1e9);
+            continue;
+        }
         if (cudaSetDevice(dev) != cudaSuccess) {
             (void)cudaGetLastError();
             continue;
@@ -881,7 +950,10 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
         size_t f = 0, tot = 0;
         uint64_t room_slots = (t == 0) ? 0 : UINT32_MAX;
         if (cudaMemGetInfo(&f, &tot) == cudaSuccess) {
-            const uint64_t keep = (t == 0) ? primary_reserve : 0;
+            /* The relocated lm-head's decode copy re-lives on the compute
+             * tier after prefill; it must not be claimed by pool slots. */
+            const uint64_t keep = (t == 0 ? primary_reserve : 0) +
+                ((t == 0) ? ds4_gpu_reloc_dense_decode_bytes() : 0);
             uint64_t room =
                 cuda_vram_room((uint64_t)f > keep ? (uint64_t)f - keep : 0);
             /* The pool is a speed cache; the decode per-call table is the
@@ -916,6 +988,15 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
             want = (uint32_t)(room_slots > UINT32_MAX ? UINT32_MAX : room_slots);
         } else {
             want = cuda_expert_pool_auto_cap(per_expert);
+        }
+        /* The fast tier at minimum holds one pass's working set: more VRAM
+         * buys more slots (walk-ahead pairs), never fewer. The room clamp
+         * below still wins when the card cannot afford the floor. */
+        if (t == 0 && pass_set != 0u && want < pass_set) {
+            fprintf(stderr,
+                    "ds4: CUDA expert pool: raising the fast tier to the "
+                    "per-pass working set (%u slots)\n", pass_set);
+            want = pass_set;
         }
         if (t == 0 && want > room_slots) {
             want = (uint32_t)(room_slots > UINT32_MAX ? UINT32_MAX : room_slots);
@@ -966,6 +1047,14 @@ static int cuda_expert_pool_ensure(uint32_t n_total_expert,
         return 0;
     }
     for (uint32_t i = 0; i < key_count; i++) p->expert_to_slot[i] = -1;
+    for (int t = 0; t < n_tiers; t++) {
+        p->tier_free[t] = (int32_t *)malloc((size_t)cap_per_tier[t] * sizeof(int32_t));
+        p->tier_free_n[t] = 0;
+        if (!p->tier_free[t]) {
+            cuda_expert_pool_release();
+            return 0;
+        }
+    }
     uint32_t base = 0;
     for (int t = 0; t < n_tiers; t++) {
         p->slot_base[t] = base;
@@ -1108,8 +1197,12 @@ static void cuda_expert_pool_publish_stats(void) {
         st.idle_tokens = p->idle_tokens;
         st.admissions = p->stat_admissions;
         st.evictions = p->stat_evictions;
-        st.idle_demotions = p->stat_idle_evictions;
+        st.idle_demotions = p->stat_demoted;
         st.deferred_first_sightings = p->stat_streak_blocked;
+        st.evictions_idle3 = p->stat_evict_idle3;
+        st.evictions_idle2 = p->stat_evict_idle2;
+        st.evictions_idle1 = p->stat_evict_idle1;
+        st.ladder_refused = p->stat_ladder_refused;
         st.hit_lookups = p->stat_lookups;
         st.hit_hits = p->stat_hits;
         for (int t = 0; t < p->n_tiers && t < DS4_PROFILER_POOL_MAX_TIERS; t++) {
@@ -1129,21 +1222,33 @@ static void cuda_expert_pool_log_batch(void) {
     const cuda_expert_pool *p = &g_expert_pool;
     if (!p->valid) return;
     static uint64_t last_admit, last_evict, last_idle, last_defer, last_tokens;
+    static uint64_t last_refuse, last_e1, last_e2, last_e3, last_copies;
     const uint64_t tokens = g_expert_pool_tokens;
     fprintf(stderr,
             "ds4: CUDA expert pool batch: tokens %llu-%llu, +%llu admissions, "
-            "+%llu evictions, +%llu idle demotions, +%llu deferred, "
-            "%u/%u slots busy\n",
+            "+%llu evictions (3-idle +%llu, 2 +%llu, 1 +%llu), +%llu demoted, "
+            "+%llu demote copies, +%llu deferred, +%llu refusals, %u/%u slots "
+            "busy\n",
             (unsigned long long)last_tokens, (unsigned long long)tokens,
             (unsigned long long)(p->stat_admissions - last_admit),
             (unsigned long long)(p->stat_evictions - last_evict),
-            (unsigned long long)(p->stat_idle_evictions - last_idle),
+            (unsigned long long)(p->stat_evict_idle3 - last_e3),
+            (unsigned long long)(p->stat_evict_idle2 - last_e2),
+            (unsigned long long)(p->stat_evict_idle1 - last_e1),
+            (unsigned long long)(p->stat_demoted - last_idle),
+            (unsigned long long)(p->stat_demote_copies - last_copies),
             (unsigned long long)(p->stat_streak_blocked - last_defer),
+            (unsigned long long)(p->stat_ladder_refused - last_refuse),
             p->slots_used, p->slots_cap);
     last_admit = p->stat_admissions;
     last_evict = p->stat_evictions;
-    last_idle = p->stat_idle_evictions;
+    last_idle = p->stat_demoted;
+    last_copies = p->stat_demote_copies;
     last_defer = p->stat_streak_blocked;
+    last_refuse = p->stat_ladder_refused;
+    last_e1 = p->stat_evict_idle1;
+    last_e2 = p->stat_evict_idle2;
+    last_e3 = p->stat_evict_idle3;
     last_tokens = tokens;
 }
 
@@ -1155,53 +1260,194 @@ static int32_t cuda_expert_pool_lookup(uint32_t layer, uint32_t expert) {
 
 static void cuda_expert_pool_touch(int32_t slot) {
     cuda_expert_pool *p = &g_expert_pool;
-    if (!p->valid || slot < 0 || (uint32_t)slot >= p->slots_used) return;
+    if (!p->valid || slot < 0 || (uint32_t)slot >= p->slots_cap) return;
     p->slot_token[slot] = p->pass;
     p->slot_pass[slot] = p->pass;
     if (p->slot_uses[slot] != UINT32_MAX) p->slot_uses[slot]++;
 }
 
-/* Least-Stale victim: protect experts already used this pass, evict stale
- * experts from earlier passes first, oldest use first; prefer stale experts
- * in layers already walked this pass over stale experts still ahead, which
- * are about to be demanded again. LRU reduces to pure oldest-use. */
-static int32_t cuda_expert_pool_pick_victim(uint32_t cur_layer, int tier) {
+/* Take a slot the janitor freed on this tier. Duplicate entries on a stack
+ * are harmless: a push that lost a race with a refill leaves the slot
+ * occupied when it is popped again, and the loop skips it. */
+static int32_t cuda_expert_pool_pop_free(int tier) {
     cuda_expert_pool *p = &g_expert_pool;
     if (tier < 0 || tier >= p->n_tiers) return -1;
+    while (p->tier_free_n[tier] > 0) {
+        const int32_t slot = p->tier_free[tier][--p->tier_free_n[tier]];
+        if (slot < 0 || p->slot_layer[slot] >= 0) continue;
+        p->slots_used++;
+        return slot;
+    }
+    return -1;
+}
+
+static void cuda_expert_pool_push_free(int tier, int32_t slot) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (tier < 0 || tier >= p->n_tiers || slot < 0) return;
+    if (p->tier_free_n[tier] >= p->slot_cap[tier]) return;   /* verified pop */
+    p->tier_free[tier][p->tier_free_n[tier]++] = slot;
+    p->slots_used--;
+}
+
+/* The 3-idle janitor, run once per decode pass at layer 0: release every
+ * pool expert that went three tokens without a request back down the
+ * cascade (the pool is a cache over the pinned arena, so demotion is pure
+ * metadata — the bytes live on). This is the residency rule itself: the
+ * pool holds only experts demanded within the last three tokens, the freed
+ * slots take the next promotion without anyone being displaced, and the
+ * victim ladder below only has to cope with genuine burst overflow. */
+static void cuda_expert_pool_demote_pass(void) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid) return;
+    for (int t = 0; t < p->n_tiers; t++) {
+        const uint32_t first = p->slot_base[t];
+        const uint32_t last = first + p->tier_used[t];
+        for (uint32_t s = first; s < last; s++) {
+            if (p->slot_layer[s] < 0) continue;   /* free or forgotten hole */
+            if (p->slot_token[s] + 3u > p->pass) continue;
+            const size_t key =
+                (size_t)p->slot_layer[s] * (size_t)p->n_total_expert +
+                (size_t)p->slot_expert[s];
+            p->expert_to_slot[key] = -1;
+            p->slot_layer[s] = -1;
+            p->slot_expert[s] = -1;
+            p->slot_uses[s] = 0;
+            cuda_expert_pool_push_free(t, (int32_t)s);
+            p->stat_demoted++;
+        }
+    }
+}
+
+/* Walking-victim search on one tier, as the working-set rule admits. A
+ * slot is a victim when its layer already ran this pass (slot_layer <
+ * cur_layer) and its expert went idle — a slot the pass re-demanded is
+ * touched, hence idle 0, and is never cut. Layer expert sets are disjoint,
+ * so a walked slot serves nothing again until the next pass; those are the
+ * per-pass working-set evictions, with the residency ladder ordering the
+ * candidates (3 idle tokens, then 2, then 1, oldest first). Janitor-freed
+ * slots double as zero-cost victims for tier sweeps. */
+static int32_t cuda_expert_pool_pick_victim_tier(uint32_t cur_layer, int tier) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (tier < 0 || tier >= p->n_tiers) return -1;
+    const int32_t hole = cuda_expert_pool_pop_free(tier);
+    if (hole >= 0) return hole;
     int32_t best = -1;
     int best_score = -1;
     uint64_t best_token = 0;
-    uint32_t best_uses = 0;
-    /* Victim search stays inside the tier: the cascade places an expert on the
-     * best tier that can host it, so giving up a slot on a faster tier to make
-     * room on a slower one would defeat the ordering. */
     const uint32_t first = p->slot_base[tier];
     const uint32_t last = first + p->tier_used[tier];
     for (uint32_t s = first; s < last; s++) {
-        int score = 0;
-        if (p->policy == 1) {
-            const int stale = p->slot_pass[s] < p->pass;
-            const int walked = p->slot_layer[s] < (int32_t)cur_layer;
-            score = stale ? (walked ? 3 : 2) : (walked ? 1 : 0);
-        }
-        if (p->idle_tokens != 0 &&
-            p->slot_token[s] + p->idle_tokens < p->pass) {
-            /* Idle for longer than the policy window: demote ahead of every
+        if (p->slot_layer[s] < 0) continue;               /* empty hole */
+        if (p->slot_layer[s] >= (int32_t)cur_layer) continue;   /* not walked */
+        const uint32_t idle =
+            p->pass > (uint64_t)p->slot_token[s]
+                ? (uint32_t)(p->pass - (uint64_t)p->slot_token[s])
+                : 0u;
+        if (idle == 0u) continue;   /* the current pass re-demanded it */
+        int score = (int)(idle >= 3u ? 192u : idle * 64u);
+        if (p->idle_tokens != 0u &&
+            (uint64_t)p->slot_token[s] + p->idle_tokens < p->pass) {
+            /* Idle longer than the policy window: demote ahead of every
              * expert that is still being asked for. */
             score += 8;
         }
-        const uint32_t uses = p->slot_uses[s];
         if (score > best_score ||
-            (score == best_score &&
-             (best < 0 || uses < best_uses ||
-              (uses == best_uses && p->slot_token[s] < best_token)))) {
+            (score == best_score && (best < 0 || p->slot_token[s] < best_token))) {
             best = (int32_t)s;
             best_score = score;
             best_token = p->slot_token[s];
-            best_uses = uses;
         }
     }
     return best;
+}
+
+/* Demote a fast-tier victim into the next slower tier with a validated
+ * peer path, keeping the demoted expert VRAM-resident for the reuse band;
+ * this is the "evicted expert is immediately demoted to the next best
+ * tier" step. Without a peer path the copy would be two separate hops
+ * through host RAM — twice the expert bytes per eviction over PCIe, more
+ * than the whole decode pass — so a no-peer box skips it and the demoted
+ * expert stays resident on the pinned-arena tier below, which serves a
+ * reused pair faster than the copies would have. The copies and the new
+ * admission's upload later share the upload stream, so the move never
+ * races the slot overwrite that follows. */
+static int cuda_expert_pool_demote_victim(int32_t victim,
+                                          uint32_t layer, uint32_t expert) {
+    cuda_expert_pool *p = &g_expert_pool;
+    if (!p->valid || victim < 0) return 0;
+    /* A peer copy lands over the DESTINATION's link, which caps at its own
+     * H2D rate — on a hetero box the demoted card's link is the slow one
+     * (here ~3 GB/s), so copying 20 MiB costs what a later arena re-upload
+     * would cost. The copy only wins when reuse is likely enough that
+     * pre-paying it beats the on-demand fetch, so gate on the victim having
+     * served at least one hit since its admission; a never-hit expert drops
+     * to the arena and pays only if it really is asked for again. */
+    if (p->slot_uses[victim] == 0) return 0;
+    const int src_tier = (int)p->slot_tier[victim];
+    for (int t = src_tier + 1; t < p->n_tiers; t++) {
+        if (!g_gpu_peer_ok[src_tier][t]) continue;  /* 2-hop copy: skip */
+        int bumped = 0;
+        int32_t dst = cuda_expert_pool_pop_free(t);
+        if (dst < 0 && p->tier_used[t] < p->slot_cap[t]) {
+            dst = (int32_t)(p->slot_base[t] + p->tier_used[t]++);
+            p->slots_used++;
+            bumped = 1;
+        }
+        if (dst < 0) continue;
+        const uint32_t src_local = cuda_expert_pool_slot_local(p, victim);
+        const uint32_t dst_local = cuda_expert_pool_slot_local(p, dst);
+        if (!cuda_expert_pool_copy(src_tier,
+                    p->gate_ptr[src_tier] +
+                        (uint64_t)src_local * p->gate_expert_bytes,
+                    t,
+                    p->gate_ptr[t] +
+                        (uint64_t)dst_local * p->gate_expert_bytes,
+                    p->gate_expert_bytes) ||
+            !cuda_expert_pool_copy(src_tier,
+                    p->up_ptr[src_tier] +
+                        (uint64_t)src_local * p->gate_expert_bytes,
+                    t,
+                    p->up_ptr[t] +
+                        (uint64_t)dst_local * p->gate_expert_bytes,
+                    p->gate_expert_bytes) ||
+            !cuda_expert_pool_copy(src_tier,
+                    p->down_ptr[src_tier] +
+                        (uint64_t)src_local * p->down_expert_bytes,
+                    t,
+                    p->down_ptr[t] +
+                        (uint64_t)dst_local * p->down_expert_bytes,
+                    p->down_expert_bytes)) {
+            /* The enqueue failed: dst holds no verified content, so undo
+             * the reservation and keep the victim on the plain path. */
+            (void)cudaGetLastError();
+            if (bumped) {
+                p->tier_used[t]--;
+                p->slots_used--;
+            }
+            p->slot_layer[dst] = -1;
+            p->slot_expert[dst] = -1;
+            cuda_expert_pool_push_free(t, dst);
+            continue;
+        }
+        /* The pair now lives on the slower tier: retarget its map entry and
+         * its cache metadata, then free the fast-tier slot. Token and uses
+         * move with the pair so its idle clock keeps running. */
+        p->slot_layer[dst] = (int32_t)layer;
+        p->slot_expert[dst] = (int32_t)expert;
+        p->slot_token[dst] = p->slot_token[victim];
+        p->slot_pass[dst] = p->slot_pass[victim];
+        p->slot_uses[dst] = p->slot_uses[victim];
+        p->expert_to_slot[(size_t)layer * p->n_total_expert + expert] = dst;
+        p->slot_layer[victim] = -1;
+        p->slot_expert[victim] = -1;
+        p->slot_uses[victim] = 0;
+        /* The victim slot itself is NOT freed here: the admission that
+         * triggered the demote fills it with the new pair next, so a
+         * freelist push would double-allocate it. tier_used stays put. */
+        p->stat_demote_copies++;
+        return 1;
+    }
+    return 0;
 }
 
 /* Reserve a slot for (layer,expert) and record it. fill_only never evicts a
@@ -1229,26 +1475,60 @@ static int32_t cuda_expert_pool_admit(uint32_t layer, uint32_t expert,
             return -1;
         }
     }
-    /* Cascade placement: the expert joins the best tier that still has a free
-     * slot; when every tier is full, it takes the victim of the best tier that
-     * has one at all, so a promotion never lands on a slower tier while a faster
-     * one has room. An eviction simply falls back to the pinned host arena (the
-     * RAM tier), which is the demotion step of the cascade. */
-    int32_t slot = -1;
-    for (int t = 0; t < p->n_tiers && slot < 0; t++) {
+    /* Cascade placement under the per-pass working-set rule. The fast tier
+     * gets the new pair whenever it can: its janitor-freed slots, then its
+     * spare capacity, then a walking victim — occupied slot whose layer
+     * already ran this pass and whose expert went idle (a re-demanded
+     * expert has idle 0 and is never cut), which is exactly the eviction
+     * the working set allows ("not used by the same layer in the previous
+     * token"). Only past the fast tier do the slower tiers offer space:
+     * their janitor-freed slots, spare capacity, then the same walking*
+     * rule. When nothing anywhere qualifies, the admission is refused and
+     * the pair is served from the pinned arena this token. */
+    int32_t slot = cuda_expert_pool_pop_free(0);
+    if (slot < 0 && p->tier_used[0] < p->slot_cap[0]) {
+        slot = (int32_t)(p->slot_base[0] + p->tier_used[0]++);
+        p->slots_used++;
+    }
+    if (slot < 0 && !fill_only)
+        slot = cuda_expert_pool_pick_victim_tier(cur_layer, 0);
+    for (int t = 1; t < p->n_tiers && slot < 0; t++)
+        slot = cuda_expert_pool_pop_free(t);
+    for (int t = 1; t < p->n_tiers && slot < 0; t++) {
         if (p->tier_used[t] >= p->slot_cap[t]) continue;
         slot = (int32_t)(p->slot_base[t] + p->tier_used[t]++);
         p->slots_used++;
     }
+    if (slot < 0 && !fill_only) {
+        for (int t = 1; t < p->n_tiers && slot < 0; t++)
+            slot = cuda_expert_pool_pick_victim_tier(cur_layer, t);
+    }
     if (slot < 0 && fill_only) {
         return -1;
     } else if (slot < 0) {
-        for (int t = 0; t < p->n_tiers && slot < 0; t++) {
-            slot = cuda_expert_pool_pick_victim(cur_layer, t);
-        }
-        if (slot < 0) return -1;
+        /* No tier had capacity and no walking victim — every resident
+         * expert is either in use this pass or its layer is still ahead. */
+        p->stat_ladder_refused++;
+        return -1;
+    }
+    if (!fill_only && p->slot_layer[slot] >= 0 &&
+        cuda_expert_pool_demote_victim(slot, layer, expert)) {
+        /* The walking victim moved down a tier by peer copy: the new pair
+         * simply replaces an emptied slot. No eviction happened. */
+    } else if (p->slot_layer[slot] >= 0) {
+        /* Displacing occupied content: class the victim by idle for the
+         * profiler, then drop its mapping (a no-peer move demotes it to
+         * the pinned arena below). */
+        const uint32_t v_idle =
+            p->pass > (uint64_t)p->slot_token[slot]
+                ? (uint32_t)(p->pass - (uint64_t)p->slot_token[slot])
+                : 0u;
+        if (v_idle >= 3u) p->stat_evict_idle3++;
+        else if (v_idle == 2u) p->stat_evict_idle2++;
+        else p->stat_evict_idle1++;
         const size_t old_key =
-            (size_t)p->slot_layer[slot] * p->n_total_expert + p->slot_expert[slot];
+            (size_t)p->slot_layer[slot] * p->n_total_expert +
+            p->slot_expert[slot];
         if (old_key < (size_t)p->n_layer * p->n_total_expert) {
             p->expert_to_slot[old_key] = -1;
             if (p->idle_tokens != 0 &&
@@ -1275,11 +1555,16 @@ static void cuda_expert_pool_forget(uint32_t layer, uint32_t expert,
     cuda_expert_pool *p = &g_expert_pool;
     if (!p->valid || layer >= p->n_layer || expert >= p->n_total_expert) return;
     p->expert_to_slot[(size_t)layer * p->n_total_expert + expert] = -1;
-    if (slot >= 0 && (uint32_t)slot < p->slots_used &&
+    if (slot >= 0 && (uint32_t)slot < p->slots_cap &&
         p->slot_layer[slot] == (int32_t)layer &&
         p->slot_expert[slot] == (int32_t)expert) {
         p->slot_layer[slot] = -1;
         p->slot_expert[slot] = -1;
+        /* A load that failed before its first service leaves an empty slot:
+         * hand it back to the freelist instead of losing it inside the
+         * tier extent (the slot was popped or bumped for this admission,
+         * so it cannot already be on the stack). */
+        cuda_expert_pool_push_free((int)p->slot_tier[slot], slot);
     }
 }
 
@@ -1554,6 +1839,7 @@ typedef struct {
 } cuda_moe_decode_graph_cache;
 
 static cuda_moe_decode_graph_cache g_moe_decode_graph[DS4_MAX_GPUS];
+static cuda_moe_decode_graph_cache g_moe_iq2_decode_graph[DS4_MAX_GPUS];
 
 static int cuda_q4_mma_ok(void);
 
@@ -1565,6 +1851,7 @@ static int cuda_q4_mma_tile16_shmem_ok(int which_down);
 
 
 static void routed_moe_decode_graph_destroy_one(int logical_tier);
+static void routed_moe_iq2_decode_graph_destroy_one(int logical_tier);
 static void routed_moe_owned_decode_graph_destroy_one(int logical_tier);
 
 /* =========================================================================
@@ -1696,6 +1983,38 @@ extern "C" uint64_t ds4_gpu_pcie_peak_bps(int tier) {
     return (tier >= 0 && tier < DS4_MAX_GPUS) ? g_prof_pcie_max_bps[tier] : 0;
 }
 
+static double cuda_probe_pcie_bw_gbps(int dev, uint64_t bytes);
+
+/* Peer read-through rule for expert-pool tiers: a remote tier's bytes are
+ * worth reading in place (or D2D-copying into the decode table) only when
+ * the remote link can deliver them into the compute tier at least as fast
+ * as the compute tier's own host-RAM ingress, the fallback every miss has
+ * anyway. A slower peer link turns extra "residency" into a slower miss
+ * path: reading it beats nothing that was not already available, and every
+ * miss over it recomputes the loss. Host-RAM ingress loses to none of the
+ * usual peer links a tier would otherwise win by homing data on; the rates
+ * come from the PCIe probe, run on demand here so the rule does not depend
+ * on probe ordering. DS4_CUDA_POOL_PEER_TIER_FORCE opts out (diagnostics). */
+static bool cuda_pool_peer_tier_reads_fast(int tier) {
+    if (tier == 0) return true; /* the compute tier reads itself */
+    if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
+    if (getenv("DS4_CUDA_POOL_PEER_TIER_FORCE") != NULL) return true;
+    if (g_prof_pcie_max_bps[0] == 0 || g_prof_pcie_max_bps[tier] == 0) {
+        int prev = 0;
+        (void)cudaGetDevice(&prev);
+        for (int d = 0; d <= tier; d++) {
+            if (g_prof_pcie_max_bps[d] != 0) continue;
+            const int dev = d < g_n_gpus ? g_gpu[d].device_id : d;
+            const double gbps =
+                cuda_probe_pcie_bw_gbps(dev, 32ull * 1024ull * 1024ull);
+            g_prof_pcie_max_bps[d] = (uint64_t)(gbps * 1e9);
+        }
+        (void)cudaSetDevice(prev);
+    }
+    return g_prof_pcie_max_bps[tier] != 0 &&
+           g_prof_pcie_max_bps[tier] >= g_prof_pcie_max_bps[0];
+}
+
 /* Device time spent inside stage-profiler boundaries. The profiler ends the
  * command stream and waits at every stage so each number covers encode plus
  * execution; that serialises the pipeline, so it is charged apart from the
@@ -1798,6 +2117,13 @@ static void cuda_decode_dispatch_env_refresh(void) {
     g_cuda_exact_score_split_fuse_inv_rope =
         getenv("DS4_CUDA_EXACT_SCORE_SPLIT_FUSE_INV_ROPE") != NULL;
     g_cuda_moe_decode_graph = getenv("DS4_CUDA_MOE_DECODE_GRAPH") != NULL;
+    /* The 4-node per-layer decode graph is the release path for the shipped
+     * IQ2_XXS/Q2_K expert family: replaying it costs a few µs where the
+     * eager chain pays ~1.2 ms of launch CPU per layer (profiler stage
+     * table). DS4_CUDA_NO_MOE_IQ2_DECODE_GRAPH falls back to the eager
+     * chain, which stays correct for any branch the graph gate refuses. */
+    g_cuda_moe_iq2_decode_graph =
+        getenv("DS4_CUDA_NO_MOE_IQ2_DECODE_GRAPH") == NULL;
 }
 
 /* WITH_DEVICE(d) { ... } scope macro.
@@ -1889,6 +2215,18 @@ extern "C" void ds4_gpu_device_cache_set_safety_mib(int device_id, int mib) {
     g_dev_cache_safety_mib[device_id] = mib > 0 ? mib : 0;
 }
 
+/* Bytes the device cache has committed on this device so far. Callers that
+ * size further installations on the same tier (the expert bank count) must
+ * subtract these: the slab grows by allocating the FULL new size alongside
+ * the old one and copying, so its budget check reads existing + want +
+ * safety against free VRAM — free alone undercounts by everything already
+ * parked here (relocated dense weights, staging bf16 banks). */
+extern "C" uint64_t ds4_gpu_device_cache_bytes(int device_id) {
+    if (device_id < 0 || device_id >= DS4_MAX_GPUS) return 0;
+    const cuda_device_cache *c = &g_dev_cache[device_id];
+    return (c->present && c->base) ? (uint64_t)c->bytes : 0;
+}
+
 struct cache_range_entry {
     uint64_t source_offset;
     uint64_t bytes;
@@ -1911,8 +2249,22 @@ struct cuda_reloc_dense {
     uint64_t bytes;
     int cache_dev;
     void *dev0_ptr;   /* lm-head copy while decode owns the tier, else NULL */
+    int   has_dev0;   /* the copy is part of the decode phase budget even
+                       * while dropped for prefill, so VRAM that sizes
+                       * itself from a prefill-time free figure counts it */
 };
 static std::vector<cuda_reloc_dense> g_reloc_dense;
+
+/* Bytes the decode phase keeps on the compute tier for the relocated dense
+ * buckets (the lm-head copy, dropped for prefill and recopied for decode).
+ * Region checks that run during prefill must include this or the first
+ * decode launches into VRAM that no longer exists. */
+extern "C" uint64_t ds4_gpu_reloc_dense_decode_bytes(void) {
+    uint64_t sum = 0;
+    for (const cuda_reloc_dense &rd : g_reloc_dense)
+        if (rd.has_dev0) sum += rd.bytes;
+    return sum;
+}
 
 struct cuda_model_range {
     const void *host_base;
@@ -3108,17 +3460,45 @@ static uint64_t cuda_model_derived_cache_oom_evict(void) {
     uint64_t freed = cuda_derived_cache_evict_only();
     if (freed != 0) return freed;
     if (g_expert_pool.valid) {
-        const uint64_t pool = cuda_expert_pool_bytes();
+        uint64_t pool = cuda_expert_pool_bytes();
         (void)cudaDeviceSynchronize();
         (void)cudaGetLastError();
         ds4_gpu_decode_graphs_invalidate();
+        const bool region_alias =
+            g_stream_handover.valid && g_stream_handover.shared &&
+            g_expert_pool.base[0] == g_stream_handover.base;
+        cuda_stream_selected_cache_release();
         cuda_expert_pool_drop();
+        if (region_alias) {
+            /* The pool aliased the staging region, so the standing release
+             * rule (region outlives the pool) returns no VRAM the arena can
+             * see — reporting those bytes freed would just make the retry
+             * fail identically. Retire the whole region instead: the next
+             * staged layer reopens only its staging prefix, and the freed
+             * bytes go to the dense range that triggered the OOM. */
+            (void)cudaSetDevice(0);
+            if (g_stream_handover.base) {
+                (void)cudaFree(g_stream_handover.base);
+            }
+            freed = g_stream_handover.bytes;
+            memset(&g_stream_handover, 0, sizeof(g_stream_handover));
+            g_expert_region_relief_latch = 1;
+            /* The drop set a re-arm cooldown so a pool-versus-arena race
+             * cannot thrash. Here the race is settled (the latch pins the
+             * region size), so re-arm on the very next ensure instead of
+             * cycling alloc/rollback once per token-layer. */
+            g_expert_pool_cooldown = 0;
+            g_expert_pool_drop_tokens = 0;
+        } else {
+            freed = pool;
+        }
         g_model_cache_full = 0;
         fprintf(stderr,
-                "ds4: CUDA released %.2f MiB of expert pool on model-range OOM; "
+                "ds4: CUDA released %.2f MiB (%s) on model-range OOM; "
                 "routed experts stream per token\n",
-                (double)pool / 1048576.0);
-        return pool;
+                (double)freed / 1048576.0,
+                region_alias ? "staging region + pool" : "expert pool");
+        return freed;
     }
     return 0;
 }
@@ -4486,6 +4866,15 @@ extern "C" int ds4_gpu_init_multi(const ds4_gpu_config *cfg) {
         c->scratch_bytes = 0;
     }
 
+    /* Peer paths are opt-in (--p2p). The validation below is also what
+     * licenses every consumer (dense relocation, cross-tier pool, peer
+     * staging) — leaving the matrix zero routes all of them to their
+     * single-tier fallbacks. */
+    if (!cfg->enable_p2p && g_n_gpus > 1)
+        fprintf(stderr,
+                "ds4: peer access disabled (--p2p not set); relocation "
+                "and cross-tier pool stay off\n");
+
     /* NxN peer-access matrix.
      *
      * Driver semantics: cudaDeviceCanAccessPeer + cudaDeviceEnablePeerAccess
@@ -4504,6 +4893,7 @@ extern "C" int ds4_gpu_init_multi(const ds4_gpu_config *cfg) {
     for (int i = 0; i < g_n_gpus; i++) {
         for (int j = 0; j < g_n_gpus; j++) {
             if (i == j) { g_gpu_peer_ok[i][j] = 1; continue; }
+            if (!cfg->enable_p2p) { g_gpu_peer_ok[i][j] = 0; continue; }
             int can = 0;
             (void)cudaDeviceCanAccessPeer(&can, g_gpu[i].device_id,
                                           g_gpu[j].device_id);
@@ -4644,6 +5034,7 @@ extern "C" void ds4_gpu_cleanup(void) {
         (void)cudaSetDevice(c->device_id);
         attention_decode_score_split_graph_destroy_one(i);
         routed_moe_decode_graph_destroy_one(i);
+        routed_moe_iq2_decode_graph_destroy_one(i);
         routed_moe_owned_decode_graph_destroy_one(i);
         if (c->boundary_event) {
             (void)cudaEventDestroy((cudaEvent_t)c->boundary_event);
@@ -25757,6 +26148,191 @@ static int routed_moe_decode_q4_graph_launch(
     return 1;
 }
 
+static void routed_moe_iq2_decode_graph_destroy_one(int logical_tier) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return;
+    cuda_moe_decode_graph_cache *c = &g_moe_iq2_decode_graph[logical_tier];
+    if (c->exec) (void)cudaGraphExecDestroy(c->exec);
+    if (c->graph) (void)cudaGraphDestroy(c->graph);
+    memset(c, 0, sizeof(*c));
+}
+
+/* IQ2_XXS/Q2_K decode graph: mirrors the q4 graph above for the family the
+ * ds4flash gguf actually ships (gate/up IQ2_XXS via the LUT kernel, down
+ * Q2_K with the fused sum6/sum3 row kernel). Four nodes — x quantize, LUT
+ * gate/up/mid, mid quantize, direct down-sum — matching the eager launches
+ * in the single-token branch below. Replay-safety holds like the q4 case:
+ * gate/up/down are table base pointers whose VALUES shift per token
+ * (slot churn remaps content), and the per-node SetParams refresh below
+ * re-binds them each launch; expert addressing stays in-kernel through
+ * selected[], so a replay is byte-for-byte the eager pass. */
+static int routed_moe_decode_iq2_graph_launch(
+        int logical_tier,
+        float *out,
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const char *gate_w,
+        const char *up_w,
+        const char *down_w,
+        cuda_block_q8_K *xq,
+        cuda_block_q8_K *midq,
+        const int32_t *selected,
+        const float *weights,
+        const float *x,
+        uint64_t gate_expert_bytes,
+        uint64_t gate_row_bytes,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t expert_in_dim,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        uint32_t n_expert,
+        uint32_t write_aux,
+        float clamp) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
+    if (n_expert != 3u && n_expert != 6u) return 0;
+    uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
+    uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
+    if (xq_blocks == 0u || midq_blocks == 0u) return 0;
+
+    cuda_moe_decode_graph_cache *c = &g_moe_iq2_decode_graph[logical_tier];
+    const bool shape_match =
+        c->valid &&
+        c->n_expert == n_expert &&
+        c->expert_in_dim == expert_in_dim &&
+        c->expert_mid_dim == expert_mid_dim &&
+        c->out_dim == out_dim;
+    if (c->valid && !shape_match) {
+        routed_moe_iq2_decode_graph_destroy_one(logical_tier);
+        c = &g_moe_iq2_decode_graph[logical_tier];
+    }
+
+    uint32_t x_rows = 1u;
+    uint32_t mid_rows = n_expert;
+    dim3 xq_grid(xq_blocks, 1u, 1u);
+    dim3 gate_grid((expert_mid_dim + MOE_DECODE_ROWS_PER_BLOCK - 1u) /
+                   MOE_DECODE_ROWS_PER_BLOCK, n_expert, 1u);
+    dim3 midq_grid(midq_blocks, n_expert, 1u);
+    dim3 down_grid((out_dim + 31u) / 32u, 1u, 1u);
+    dim3 block(256, 1u, 1u);
+
+    void *xq_args[] = { &xq, &x, &expert_in_dim, &x_rows };
+    cudaKernelNodeParams xq_params;
+    memset(&xq_params, 0, sizeof(xq_params));
+    xq_params.func = (void *)q8_K_quantize_kernel;
+    xq_params.gridDim = xq_grid;
+    xq_params.blockDim = block;
+    xq_params.kernelParams = xq_args;
+
+    void *gate_args[] = {
+        &gate_out, &up_out, &mid_out, &gate_w, &up_w, &xq, &selected,
+        &weights, &gate_expert_bytes, &gate_row_bytes, &xq_blocks,
+        &expert_mid_dim, &n_expert, &write_aux, &clamp
+    };
+    cudaKernelNodeParams gate_params;
+    memset(&gate_params, 0, sizeof(gate_params));
+    gate_params.func =
+        (void *)moe_gate_up_mid_decode_lut_qwarp32_kernel;
+    gate_params.gridDim = gate_grid;
+    gate_params.blockDim = block;
+    gate_params.kernelParams = gate_args;
+
+    void *midq_args[] = { &midq, &mid_out, &expert_mid_dim, &mid_rows };
+    cudaKernelNodeParams midq_params;
+    memset(&midq_params, 0, sizeof(midq_params));
+    midq_params.func = (void *)q8_K_quantize_kernel;
+    midq_params.gridDim = midq_grid;
+    midq_params.blockDim = block;
+    midq_params.kernelParams = midq_args;
+
+    void *down_args[] = {
+        &out, &down_w, &midq, &selected, &down_expert_bytes,
+        &down_row_bytes, &midq_blocks, &out_dim
+    };
+    cudaKernelNodeParams down_params;
+    memset(&down_params, 0, sizeof(down_params));
+    down_params.gridDim = down_grid;
+    down_params.blockDim = block;
+    down_params.kernelParams = down_args;
+    if (n_expert == 6u) {
+        down_params.func = (void *)moe_down_sum6_qwarp32_kernel;
+    } else {
+        down_params.func = (void *)moe_down_sum3_qwarp32_kernel;
+    }
+
+    if (!c->valid) {
+        cudaError_t err = cudaGraphCreate(&c->graph, 0);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "ds4: routed MoE IQ2 decode graph create failed: %s\n",
+                    cudaGetErrorString(err));
+            routed_moe_iq2_decode_graph_destroy_one(logical_tier);
+            return -1;
+        }
+        err = cudaGraphAddKernelNode(&c->xq_node, c->graph, NULL, 0,
+                                     &xq_params);
+        if (err == cudaSuccess) {
+            err = cudaGraphAddKernelNode(&c->gate_node, c->graph,
+                                         &c->xq_node, 1, &gate_params);
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphAddKernelNode(&c->midq_node, c->graph,
+                                         &c->gate_node, 1, &midq_params);
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphAddKernelNode(&c->down_node, c->graph,
+                                         &c->midq_node, 1, &down_params);
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphInstantiate(&c->exec, c->graph, NULL, NULL, 0);
+        }
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    "ds4: routed MoE IQ2 decode graph instantiate failed: %s\n",
+                    cudaGetErrorString(err));
+            routed_moe_iq2_decode_graph_destroy_one(logical_tier);
+            return -1;
+        }
+        c->n_expert = n_expert;
+        c->expert_in_dim = expert_in_dim;
+        c->expert_mid_dim = expert_mid_dim;
+        c->out_dim = out_dim;
+        c->valid = 1;
+    } else {
+        cudaError_t err =
+            cudaGraphExecKernelNodeSetParams(c->exec, c->xq_node,
+                                             &xq_params);
+        if (err == cudaSuccess) {
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->gate_node,
+                                                   &gate_params);
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->midq_node,
+                                                   &midq_params);
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphExecKernelNodeSetParams(c->exec, c->down_node,
+                                                   &down_params);
+        }
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    "ds4: routed MoE IQ2 decode graph update failed: %s\n",
+                    cudaGetErrorString(err));
+            routed_moe_iq2_decode_graph_destroy_one(logical_tier);
+            return -1;
+        }
+    }
+
+    cudaError_t err = cudaGraphLaunch(c->exec, cuda_decode_stream());
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: routed MoE IQ2 decode graph launch failed: %s\n",
+                cudaGetErrorString(err));
+        routed_moe_iq2_decode_graph_destroy_one(logical_tier);
+        return -1;
+    }
+    return 1;
+}
+
 /* Owned-streaming decode graph: one graph per tier running the same four
  * kernels the eager path below launches (x quantize, gate/up/mid LUT, mid
  * quantize, down). Expert addressing is in-kernel through the slot-id
@@ -28179,6 +28755,34 @@ static int routed_moe_launch(
             getenv("DS4_CUDA_MOE_MIDQ_SIDECAR") != NULL &&
             getenv("DS4_CUDA_MOE_NO_MIDQ_SIDECAR") == NULL;
         float *midq_sidecar = use_q4_midq_sidecar ? (float *)up->ptr : NULL;
+        /* One-shot note when either decode-graph env is set: say once
+         * whether this model's route can take a graph — the q4 path covers
+         * q4_K/q4_K weights, the IQ2 path covers IQ2_XXS/Q2_K; a model in
+         * neither family falls through eager regardless of the flags. */
+        if (g_cuda_moe_decode_graph || g_cuda_moe_iq2_decode_graph) {
+            static bool moe_graph_note_once;
+            if (!moe_graph_note_once) {
+                moe_graph_note_once = true;
+                const char *route;
+                /* Engagement needs a single-token decode batch and the
+                 * default eager variants, but the first call here is a
+                 * prefill chunk, so this note can only classify the
+                 * tensor family — not whether one call engaged. */
+                if (q4k_path) {
+                    route = "applicable (q4_K route; engages on "
+                            "single-token decode)";
+                } else if (iq2_path) {
+                    route = "applicable (IQ2_XXS/Q2_K route; engages on "
+                            "single-token decode)";
+                } else {
+                    route = "NOT applicable to this model's tensor types";
+                }
+                fprintf(stderr,
+                        "ds4: DS4_CUDA MoE decode graph %s "
+                        "(expert tensor types: gate/up %u, down %u)\n",
+                        route, gate_type, down_type);
+            }
+        }
         if (g_cuda_moe_decode_graph &&
             !owned_filtered &&
             !profile_moe &&
@@ -28215,6 +28819,63 @@ static int routed_moe_launch(
                     write_gate_up,
                     clamp,
                     (const float *)x->ptr);
+            if (grc == 1) return 1;
+            if (grc < 0) return 0;
+        }
+        if (g_cuda_moe_iq2_decode_graph && iq2_path && n_tokens == 1u &&
+            getenv("DS4_CUDA_MOE_DECODE_GRAPH_TRACE") != NULL) {
+            /* One-shot per process: every leg of the gate below at the
+             * first single-token decode call, so a silent refusal is a
+             * printed leg instead of a missing t/s jump. */
+            static bool moe_iq2_gate_diag_once;
+            if (!moe_iq2_gate_diag_once) {
+                moe_iq2_gate_diag_once = true;
+                fprintf(stderr,
+                        "ds4: IQ2 decode graph gate: owned_filtered=%u "
+                        "profile_moe=%u lut_gate=%u direct_down=%u "
+                        "direct_midq=%u write_gate_up=%u n_expert=%u "
+                        "xq_blocks=%u (in_dim=%u mid=%u out=%u midq_blocks="
+                        "%u)\n",
+                        owned_filtered, profile_moe, use_decode_lut_gate,
+                        use_direct_down_sum, use_direct_midq, write_gate_up,
+                        n_expert, xq_blocks, expert_in_dim, expert_mid_dim,
+                        out_dim, midq_blocks);
+            }
+        }
+        if (g_cuda_moe_iq2_decode_graph &&
+            !owned_filtered &&
+            !profile_moe &&
+            iq2_path &&
+            n_tokens == 1u &&
+            use_decode_lut_gate &&
+            use_direct_down_sum &&
+            !use_direct_midq &&
+            !write_gate_up &&
+            (n_expert == 3u || n_expert == 6u)) {
+            int grc = routed_moe_decode_iq2_graph_launch(
+                    logical_tier,
+                    (float *)out->ptr,
+                    (float *)gate->ptr,
+                    (float *)up->ptr,
+                    (float *)mid->ptr,
+                    gate_w,
+                    up_w,
+                    down_w,
+                    xq,
+                    midq,
+                    (const int32_t *)selected->ptr,
+                    (const float *)weights->ptr,
+                    (const float *)x->ptr,
+                    gate_expert_bytes,
+                    gate_row_bytes,
+                    down_expert_bytes,
+                    down_row_bytes,
+                    expert_in_dim,
+                    expert_mid_dim,
+                    out_dim,
+                    n_expert,
+                    write_gate_up,
+                    clamp);
             if (grc == 1) return 1;
             if (grc < 0) return 0;
         }
@@ -30170,58 +30831,85 @@ extern "C" int ds4_gpu_args_probe_auto_cuda(const int      *device_filter,
     }
     out->n_gpus = n_dev;
     out->safety_margin_bytes = safety_margin_bytes;
-    for (int i = 0; i < n_dev; i++) {
-        int d = devs[i];
-        rc = cudaSetDevice(d);
-        if (rc != cudaSuccess) {
-            if (errbuf && errbuflen) {
-                snprintf(errbuf, errbuflen,
-                         "cudaSetDevice(%d) failed: %s",
-                         d, cudaGetErrorString(rc));
+    /* A device momentarily near zero free memory (a dying process still owns
+     * its context, the driver is mid-release) makes free_b - reserve = 0 and
+     * the engine would reject the empty budget. Free memory only grows as
+     * contexts leave, so re-read rather than racing; then fail loudly with
+     * the measured number instead of shipping a config the engine refuses. */
+    static const int kProbeTries = 4;
+    size_t last_free[DS4_MAX_GPUS] = {0};
+    size_t last_total[DS4_MAX_GPUS] = {0};
+    for (int attempt = 0; attempt < kProbeTries; attempt++) {
+        bool zero_budget = false;
+        for (int i = 0; i < n_dev; i++) {
+            int d = devs[i];
+            rc = cudaSetDevice(d);
+            if (rc != cudaSuccess) {
+                if (errbuf && errbuflen) {
+                    snprintf(errbuf, errbuflen,
+                             "cudaSetDevice(%d) failed: %s",
+                             d, cudaGetErrorString(rc));
+                }
+                return 1;
             }
-            return 1;
-        }
-        size_t free_b = 0, total_b = 0;
-        rc = cudaMemGetInfo(&free_b, &total_b);
-        if (rc != cudaSuccess) {
-            if (errbuf && errbuflen) {
-                snprintf(errbuf, errbuflen,
-                         "cudaMemGetInfo on device %d failed: %s",
-                         d, cudaGetErrorString(rc));
+            size_t free_b = 0, total_b = 0;
+            rc = cudaMemGetInfo(&free_b, &total_b);
+            if (rc != cudaSuccess) {
+                if (errbuf && errbuflen) {
+                    snprintf(errbuf, errbuflen,
+                             "cudaMemGetInfo on device %d failed: %s",
+                             d, cudaGetErrorString(rc));
+                }
+                return 1;
             }
-            return 1;
+            if (i < DS4_MAX_GPUS) { last_free[i] = free_b; last_total[i] = total_b; }
+            /* Auto-mode reserve. Auto-probe is the only place we override
+             * the user's stated budget, so this is where the conservative-
+             * on-the-user's-behalf reserve belongs. The
+             * engine path (engine_classify_multi_tier) still subtracts the
+             * user-supplied safety_margin_bytes + the cuBLAS workspace from
+             * whatever budget we hand back; that math is unchanged and
+             * applies on top of the reserve we trim here.
+             *
+             * Reserve = max(2 GiB, 5 % of free). Why these numbers:
+             *   - 2 GiB floor covers runtime scratch / Q8 dequant caches /
+             *     MTP optional state on small GPUs (8-12 GB cards) where
+             *     5 % is < 1 GiB and not enough headroom.
+             *   - 5 % of free scales the reserve up on larger cards where
+             *     workspace + KV growth needs proportionally more room.
+             * Explicit --gpu-vram 47,37 budgets do not go through this
+             * probe and are unaffected. */
+            const size_t reserve_floor = (size_t)2ull * 1024ull * 1024ull * 1024ull;
+            const size_t reserve_pct = free_b / 20u;
+            size_t reserve = reserve_floor > reserve_pct ? reserve_floor : reserve_pct;
+            /* The probe is the outermost budget decision; the per-device floor
+             * must survive it, so it is a lower bound on the reserve, not an
+             * extra subtraction further down the stack. */
+            if ((uint64_t)reserve < ds4_gpu_vram_headroom_bytes()) {
+                reserve = (size_t)ds4_gpu_vram_headroom_bytes();
+            }
+            const size_t budget = free_b > reserve ? (free_b - reserve) : 0;
+            (void)safety_margin_bytes;
+            out->device_indices[i] = d;
+            out->vram_bytes[i] = budget;
+            if (i < DS4_MAX_GPUS) last_free[i] = free_b;
+            if (budget == 0) zero_budget = true;
         }
-        /* Auto-mode reserve. Auto-probe is the only place we override
-         * the user's stated budget, so this is where the conservative-
-         * on-the-user's-behalf reserve belongs. The
-         * engine path (engine_classify_multi_tier) still subtracts the
-         * user-supplied safety_margin_bytes + the cuBLAS workspace from
-         * whatever budget we hand back; that math is unchanged and
-         * applies on top of the reserve we trim here.
-         *
-         * Reserve = max(2 GiB, 5 % of free). Why these numbers:
-         *   - 2 GiB floor covers runtime scratch / Q8 dequant caches /
-         *     MTP optional state on small GPUs (8-12 GB cards) where
-         *     5 % is < 1 GiB and not enough headroom.
-         *   - 5 % of free scales the reserve up on larger cards where
-         *     workspace + KV growth needs proportionally more room.
-         * Explicit --gpu-vram 47,37 budgets do not go through this
-         * probe and are unaffected. */
-        const size_t reserve_floor = (size_t)2ull * 1024ull * 1024ull * 1024ull;
-        const size_t reserve_pct = free_b / 20u;
-        size_t reserve = reserve_floor > reserve_pct ? reserve_floor : reserve_pct;
-        /* The probe is the outermost budget decision; the per-device floor
-         * must survive it, so it is a lower bound on the reserve, not an
-         * extra subtraction further down the stack. */
-        if ((uint64_t)reserve < ds4_gpu_vram_headroom_bytes()) {
-            reserve = (size_t)ds4_gpu_vram_headroom_bytes();
+        if (!zero_budget) return 0;
+        if (attempt + 1 < kProbeTries) {
+            struct timespec ts = {0, 400000000L};
+            nanosleep(&ts, NULL);
         }
-        const size_t budget = free_b > reserve ? (free_b - reserve) : 0;
-        (void)safety_margin_bytes;
-        out->device_indices[i] = d;
-        out->vram_bytes[i] = budget;
     }
-    return 0;
+    if (errbuf && errbuflen) {
+        size_t f = last_free[0] / (1024 * 1024);
+        size_t t = last_total[0] / (1024 * 1024);
+        snprintf(errbuf, errbuflen,
+                 "device shows %zu MiB free of %zu MiB; another process may "
+                 "still be releasing its context",
+                 f, t);
+    }
+    return 1;
 }
 
 /* §1.1 device probe for the role planner. Attribute-only (cheap) plus a pinned
@@ -31671,7 +32359,8 @@ extern "C" int ds4_gpu_reloc_dense_register(const ds4_tensor_range *rr,
     g_reloc_dense.clear();
     for (int i = 0; i < nr; i++) {
         cuda_reloc_dense rd = { rr[i].source_offset, rr[i].bytes,
-                                g_gpu[1].device_id, NULL };
+                                g_gpu[1].device_id, NULL,
+                                rr[i].source_offset == rr[head_i].source_offset };
         g_reloc_dense.push_back(rd);
     }
     /* The lm-head copy starts populated so the first decode capture — which
@@ -31760,6 +32449,31 @@ static void cuda_stream_phase_enter(int phase) {
          * fallback handover remains for runs where no pool was allocated. */
         cuda_stream_selected_cache_handover();
         cuda_reloc_dense_recopy();
+        /* One-time VRAM inventory at decode resume: the first decode has
+         * historically failed the pair-quantize launch on a tier that fit
+         * every prefill-phase budget. The print states what is resident so
+         * the uncounted remainder (CUDA context overhead, per-phase
+         * scratch, or a leak) is a measured number, not a guess. */
+        static int vram_inventory_done;
+        if (!vram_inventory_done) {
+            vram_inventory_done = 1;
+            size_t f[2] = {0, 0}, t[2] = {0, 0};
+            for (int d = 0; d < 2 && d < g_n_gpus; d++) {
+                if (cudaSetDevice(g_gpu[d].device_id) == cudaSuccess)
+                    (void)cudaMemGetInfo(&f[d], &t[d]);
+            }
+            fprintf(stderr,
+                    "ds4: VRAM inventory at decode resume: dev0 free %.2f GiB "
+                    "(resident dense %.2f, bank %.2f, lm-head copy %.2f), "
+                    "dev1 free %.2f GiB (resident dense %.2f, bank %.2f)\n",
+                    (double)f[0] / 1073741824.0,
+                    (double)g_prof_resident[0].dense / 1073741824.0,
+                    (double)g_prof_resident[0].expert / 1073741824.0,
+                    (double)ds4_gpu_reloc_dense_decode_bytes() / 1073741824.0,
+                    (double)f[1] / 1073741824.0,
+                    (double)g_prof_resident[1].dense / 1073741824.0,
+                    (double)g_prof_resident[1].expert / 1073741824.0);
+        }
     }
     g_stream_phase = phase;
 }
@@ -32080,6 +32794,7 @@ static int cuda_stream_selected_cache_begin_load(
      * it would claim VRAM the arena is about to need. */
     if (allow_pool && slot_count == 6u && table->layer == 0u) {
         g_expert_pool.pass++;
+        cuda_expert_pool_demote_pass();
         g_expert_pool_tokens++;   /* survives pool drop/release */
         if ((g_expert_pool_tokens & 15u) == 0u) cuda_expert_pool_publish_stats();
         /* Steady-state cascade traffic, one line per 4096 tokens: per-expert
@@ -32661,6 +33376,18 @@ static int cuda_stream_selected_cache_begin_load(
             if (pool_slot[t] < 0) continue;
             const uint32_t slot = (uint32_t)pool_slot[t];
             const int tier = (int)g_expert_pool.slot_tier[slot];
+            if (!cuda_pool_peer_tier_reads_fast(tier)) {
+                /* The slot homed on a tier whose link cannot feed the
+                 * compute tier faster than pinned RAM: shed it and serve
+                 * this token from the arena instead. Reading it over the
+                 * slow link would make every read of this expert a
+                 * regression against the miss path, so the pool gives the
+                 * pair back and re-admits it on a fast tier. */
+                cuda_expert_pool_forget(table->layer, table_ids[t],
+                                        (int32_t)slot);
+                pool_slot[t] = -1;
+                continue;
+            }
             const uint32_t local = cuda_expert_pool_slot_local(&g_expert_pool, (int32_t)slot);
             const uint64_t gate_off = (uint64_t)local * table->gate_expert_bytes;
             const uint64_t down_off = (uint64_t)local * table->down_expert_bytes;
@@ -39210,10 +39937,33 @@ static void cuda_expert_region_open(const ds4_gpu_stream_expert_table *table) {
      * selections, which the staging layout relies on, so it is reserved
      * unconditionally. */
     const int zero_slot = 1;
-    const uint32_t slots = table->n_total_expert + 1u;
+    uint32_t slots = table->n_total_expert + 1u;
     if (record == 0 || (uint64_t)slots > UINT64_MAX / record ||
         (uint64_t)slots * record > (uint64_t)SIZE_MAX) {
         return;
+    }
+    {
+        /* The staging prefix is the full expert union and the pool aliases
+         * this same slab, so every slot above it is pure decode re-admission
+         * capacity. Take the whole headroom-legal remainder at open: the
+         * region size locks the pool for the session, and under-sizing it
+         * leaves the fastest ingress (host RAM) fetching bytes the pool
+         * could have cached. After an OOM relief retired the region, stay
+         * at the prefix: the dense arena won that race once for this
+         * session and must keep it. */
+        size_t probe_b = 0, probe_tot = 0;
+        if (cudaMemGetInfo(&probe_b, &probe_tot) == cudaSuccess &&
+            !g_expert_region_relief_latch) {
+            const uint64_t reloc0 = ds4_gpu_reloc_dense_decode_bytes();
+            const uint64_t room =
+                cuda_vram_room(probe_b > reloc0 ? probe_b - reloc0 : 0);
+            const uint32_t room_slots = (uint32_t)(room / record);
+            if (room_slots > slots && room_slots <= slots + 512u) {
+                slots = room_slots;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
     }
     const uint64_t need = (uint64_t)slots * record;
     if (cudaSetDevice(0) != cudaSuccess) {
@@ -39230,7 +39980,12 @@ static void cuda_expert_region_open(const ds4_gpu_stream_expert_table *table) {
         return;
     }
     const uint64_t headroom = ds4_gpu_vram_headroom_bytes();
-    if ((uint64_t)free_b < need + headroom) {
+    /* The relocated lm-head's compute-tier copy is dropped for prefill and
+     * recopied when decode resumes; the free figure this check measures is
+     * a prefill-phase figure, so the decode copy plus headroom must count
+     * here or the first decode launches into VRAM that is already gone. */
+    const uint64_t reloc_decode = ds4_gpu_reloc_dense_decode_bytes();
+    if ((uint64_t)free_b < need + headroom + reloc_decode) {
         /* On the per-layer load path: report the verdict once, not once per
          * layer per token. */
         static int skip_reported;
@@ -39238,22 +39993,25 @@ static void cuda_expert_region_open(const ds4_gpu_stream_expert_table *table) {
             skip_reported = 1;
             fprintf(stderr,
                     "ds4: expert region fit: need %llu B (%.2f MiB), free %llu "
-                    "B (%.2f MiB of %.2f MiB), headroom %llu B -> "
-                    "skip (does not fit)\n",
+                    "B (%.2f MiB of %.2f MiB), headroom %llu B, decode "
+                    "reloc copy %llu B -> skip (does not fit)\n",
                     (unsigned long long)need, (double)need / 1048576.0,
                     (unsigned long long)free_b, (double)free_b / 1048576.0,
                     (double)total_b / 1048576.0,
-                    (unsigned long long)headroom);
+                    (unsigned long long)headroom,
+                    (unsigned long long)reloc_decode);
         }
         return;
     }
     const uint64_t bytes = need;
     fprintf(stderr,
             "ds4: expert region fit: need %llu B (%.2f MiB), free %llu B "
-            "(%.2f MiB of %.2f MiB), headroom %llu B -> allocate\n",
+            "(%.2f MiB of %.2f MiB), headroom %llu B, decode reloc copy "
+            "%llu B -> allocate\n",
             (unsigned long long)bytes, (double)bytes / 1048576.0,
             (unsigned long long)free_b, (double)free_b / 1048576.0,
-            (double)total_b / 1048576.0, (unsigned long long)headroom);
+            (double)total_b / 1048576.0, (unsigned long long)headroom,
+            (unsigned long long)reloc_decode);
     void *base = NULL;
     if (cudaMalloc(&base, (size_t)bytes) != cudaSuccess) {
         (void)cudaGetLastError();

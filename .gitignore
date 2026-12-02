@@ -78,4 +78,10 @@ __pycache__/
 /tests/test_timeline
 /trace.jsonl
 /cufile.log
+/ds4-decode.nsys-rep
+/ds4-decode.sqlite
+/ds4-decode-tokens.csv
 /tests/test_prompt_prefix
+/.run/
+/.deepinfer-ref/
+/p2pcheck

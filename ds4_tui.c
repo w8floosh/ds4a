@@ -93,8 +93,13 @@ typedef enum {
 } tui_key;
 
 typedef enum {
-    PV_OVERVIEW = 0, PV_TOKENS, PV_DETAIL, PV_DEVICES, PV_EXPERTS
+    PV_OVERVIEW = 0, PV_TOKENS, PV_DEVICES, PV_METRICS
 } prof_view;
+
+/* Profiling profiles: what is collected, not just shown. See the
+ * ds4_prof_profile_level enum in ds4_profiler.h; the TUI caches the level in
+ * t->profile and 'p' cycles basic -> advanced -> verbose. The default is
+ * advanced: full detail without taxing the run it measures. */
 
 /* One decode token records thousands of ordered events (a boundary per stage,
  * plus experts and transfers). The pane is a reader, not a dump, so it shows
@@ -190,7 +195,7 @@ struct ds4_tui {
     int detail_event_n, detail_event_cap;
     ds4_prof_expert_trace *detail_experts;
     int detail_expert_n, detail_expert_cap;
-    int granular;
+    int profile;                /* ds4_prof_profile_level as int */
     int breakpoints;
     int paused;
     int records_enabled;
@@ -199,6 +204,7 @@ struct ds4_tui {
     int list_valid;
     int list_frozen;
     int page;
+    int token_follow;   /* token-detail pane tracks the newest record (arrows park it) */
     uint64_t list_newest_seq;
     int new_count;
 
@@ -291,21 +297,6 @@ static void doc_line(tui_doc *d, unsigned char style, const char *fmt, ...) {
     doc_nl(d);
 }
 
-/* A line whose columns matter (a table row): never wrapped, clipped instead,
- * so numbers stay under their header while the row scrolls sideways. */
-static void doc_line_wide(tui_doc *d, unsigned char style, const char *fmt, ...) {
-    char tmp[2048];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) n = 0;
-    if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
-    const size_t start = d->len;
-    doc_putn(d, tmp, (size_t)n, style);
-    for (size_t i = start; i < d->len; i++) d->st[i] |= ST_NOWRAP;
-    doc_nl(d);
-}
 
 /* ----------------------------------------------------------------- width -- */
 
@@ -1080,12 +1071,15 @@ static void screen_fit(screen *s, int row, int col, uint8_t style,
 
 static const char *view_name(prof_view v) {
     switch (v) {
-    case PV_TOKENS: return "tokens";
-    case PV_DETAIL: return "token detail";
-    case PV_DEVICES: return "devices";
-    case PV_EXPERTS: return "experts";
+    case PV_TOKENS: return "token detail";
+    case PV_DEVICES: return "device usage";
+    case PV_METRICS: return "expert locality";
     default: return "overview";
     }
+}
+
+static const char *profile_name(int level) {
+    return ds4_profiler_profile_name((ds4_prof_profile_level)level);
 }
 
 static const char *kind_short(uint8_t k) {
@@ -1354,6 +1348,16 @@ static void list_refresh(ds4_tui *t, int force) {
         t->sel_seq = t->list[t->sel].seq;
         t->have_sel = 1;
     }
+    /* Live-follow: while the user is not walking history, the detail stays on
+     * the newest filtered record as new ones stream in. */
+    if (t->token_follow && t->list_n > 0) {
+        int ni = 0;
+        for (int i = 1; i < t->list_n; i++)
+            if (t->list[i].seq > t->list[ni].seq) ni = i;
+        t->sel = ni;
+        t->sel_seq = t->list[ni].seq;
+        t->have_sel = 1;
+    }
 }
 
 static const ds4_prof_record_meta *sel_meta(ds4_tui *t) {
@@ -1369,10 +1373,6 @@ static const ds4_prof_record_meta *sel_meta(ds4_tui *t) {
     return &t->list[t->sel];
 }
 
-static int token_page_size(const ds4_tui *t) {
-    int ps = t->prof_rows - (t->prof_rows < 14 ? 4 : 10);
-    return ps < 2 ? 2 : ps;
-}
 
 static void detail_open(ds4_tui *t, uint64_t seq) {
     t->detail_ready = 0;
@@ -1401,7 +1401,8 @@ static void detail_open(ds4_tui *t, uint64_t seq) {
     }
     t->detail_seq = seq;
     t->detail_ready = 1;
-    t->pv = PV_DETAIL;
+    /* No view switch: the merged tokens view renders the detail under its
+     * list; being idle here would jump the reader out of the view anyway. */
     t->prof_scroll = 0;
     t->dirty = 1;
 }
@@ -1425,9 +1426,14 @@ static void build_overview(ds4_tui *t) {
     doc_line(d, ST_TITLE, " D %.2f t/s  P %.2f t/s",
              ds4_prof_avg(&tm->tokens_per_s),
              ds4_prof_avg(&tm->prefill_tokens_per_s));
-    doc_line(d, ST_GRAY, " capture %s  n=%llu  (p: per-stage detail costs "
-             "device syncs)", t->granular ? "on" : "off",
-             (unsigned long long)tm->tokens);
+    doc_line(d, ST_GRAY, " profile %s  n=%llu tokens  (p: cycle the level; "
+             "%s)", profile_name(t->profile),
+             (unsigned long long)tm->tokens,
+             t->profile == DS4_PROF_PROFILE_VERBOSE
+                 ? "verbose times stageboundaries with device syncs"
+                 : t->profile == DS4_PROF_PROFILE_BASIC
+                     ? "record detail off"
+                     : "full records without extra syncs");
 
     /* The newest decode token and the newest prefill chunk describe the same
      * moment, so they share a row as soon as the pane fits two columns; each
@@ -1495,8 +1501,9 @@ static void build_overview(ds4_tui *t) {
         tui_doc *dd = &bd->doc, *dp = &bp->doc;
         doc_line(dd, ST_CYAN, " decode");
         doc_line(dd, ST_NORMAL, "   wall %.2f ms/token", wall);
-        doc_line(dd, ST_NORMAL, "   stage sum %.2f ms (%.0f%% of wall)",
-                 dper, wall > 0 ? 100.0 * dper / wall : 0);
+        doc_line(dd, ST_NORMAL, "   overlap spans sum %.2f ms — not additive:"
+                 " stages run concurrently, so spans overcount the token",
+                 dper);
         /* What the measurement costs: recording work plus the device sync at
          * every stage boundary. Stage capture is what makes the per-stage table
          * possible and what serialises the pipeline, so its price is named. */
@@ -1518,8 +1525,8 @@ static void build_overview(ds4_tui *t) {
         doc_line(dp, ST_CYAN, " prefill");
         if (tm->prefill_tokens) {
             doc_line(dp, ST_NORMAL, "   wall %.2f ms/chunk", pwall);
-            doc_line(dp, ST_NORMAL, "   stage sum %.2f ms/chunk (%.0f%% of wall)",
-                     pchunk, pwall > 0 ? 100.0 * pchunk / pwall : 0);
+            doc_line(dp, ST_NORMAL, "   overlap spans sum %.2f ms/chunk — "
+                     "not additive: stages run concurrently", pchunk);
             doc_line(dp, ST_GRAY, "   %s/token moved", bpt);
             doc_line(dp, ST_GRAY, "   %llu tokens in %llu chunks",
                      (unsigned long long)tm->prefill_tokens,
@@ -1621,93 +1628,66 @@ static void build_overview(ds4_tui *t) {
                        rows, n, sums[pass], units);
         }
         if (pass_n == 0)
-            doc_line(d, ST_YELLOW, "  no stage rows captured (capture is %s)",
-                     t->granular ? "on" : "off");
+            doc_line(d, ST_YELLOW, "  no stage rows (verbose profile measures "
+                     "them: p cycles the level)");
         doc_blocks(t, d, pass_n, 74);
     }
 
-    /* Residency and the live device list answer related questions (where do the
-     * experts live, how full is each device), so they share a row when both
-     * columns stay readable. */
+    /* Wall composition, computed from counters that exist at every profile
+     * level, so the overview stays truthful while capture is off. Rows are
+     * elapsed splits of the same wall clock: host and device-wait sum to the
+     * wall exactly; the indented rows subdivide the row above them. The
+     * transfer row is a reference, not part of the sum: link transfers run
+     * concurrently with compute, so charging them would double-count. */
+    doc_line(d, ST_TITLE, " Cost of one token (composes to 100%)");
     {
-        const ds4_profiler_stats *st = &v->stats;
-        const ds4_profiler_host_stats *hs = &v->host;
-        uint64_t gpu_exp = 0;
-        for (int i = 0; i < st->n_devices; i++) gpu_exp += st->dev[i].expert_count;
-        const uint64_t ram_exp = st->host_arena_capacity_bytes ? st->host_arena_experts
-                                                              : st->host_experts_resident;
-        const uint64_t total = hs->total_experts;
-        const uint64_t ssd = total > gpu_exp + ram_exp ? total - gpu_exp - ram_exp : 0;
-        tui_block *br = block_alloc(t, 2, 46, 0);
-        tui_block *bd = block_alloc(t, 2, 46, 1);
-        doc_line(&br->doc, ST_TITLE, " Expert residency");
-        doc_line(&br->doc, ST_NORMAL, "  %llu experts: %llu GPU, %llu RAM, %llu SSD",
-                 (unsigned long long)total, (unsigned long long)gpu_exp,
-                 (unsigned long long)ram_exp, (unsigned long long)ssd);
-        if (st->host_arena_capacity_bytes) {
-            /* Pinned memory cannot be reclaimed, so the pin is sized once up
-             * front and filled lazily: "reserved" and "filled" are different
-             * numbers and printing them as used/of-allocated made the pin look
-             * like a short allocation. */
-            char bu[24], bc[24];
-            ds4_profiler_format_bytes(bu, sizeof(bu), st->host_arena_used_bytes);
-            ds4_profiler_format_bytes(bc, sizeof(bc), st->host_arena_capacity_bytes);
-            const double pct = st->host_arena_capacity_bytes
-                ? 100.0 * (double)st->host_arena_used_bytes /
-                      (double)st->host_arena_capacity_bytes : 0;
-            doc_line(&br->doc, ST_NORMAL, "  pinned host arena %s reserved", bc);
-            doc_line(&br->doc, ST_NORMAL, "  filled %s (%.0f%%), %llu experts",
-                     bu, pct, (unsigned long long)st->host_arena_experts);
-            doc_line(&br->doc, ST_GRAY,
-                     "  hits %llu  misses %llu  admissions %llu",
-                     (unsigned long long)st->host_arena_hits,
-                     (unsigned long long)st->host_arena_misses,
-                     (unsigned long long)st->host_arena_admissions);
-            /* Zero admissions next to free slots reads as a stuck arena, so
-             * name the one case where it is intended: a preload that filled
-             * the pin leaves no room to admit into. */
-            if (!st->host_arena_admission)
-                doc_line(&br->doc, ST_GRAY,
-                         "  admission off: the preload filled the pin");
+        const double ntok = tm->tokens ? (double)tm->tokens : 0.0;
+        const double wall = ntok ? tm->per_token_ms.sum / ntok : 0.0;
+        const double host = ntok ? tm->host_ms.sum / ntok : 0.0;
+        const double dread = ntok ? tm->host_read_ms.sum / ntok : 0.0;
+        const double dwait = ntok ? tm->device_wait_ms.sum / ntok : 0.0;
+        const double upl = ntok ? tm->device_upload_ms.sum / ntok : 0.0;
+        const double rb = ntok ? tm->device_readback_ms.sum / ntok : 0.0;
+        const double sync = ntok ? tm->device_sync_ms.sum / ntok : 0.0;
+        const double psync = ntok ? tm->profiler_sync_ms.sum / ntok : 0.0;
+        tui_block *b = block_alloc(t, 1, 52, 0);
+        doc_line(&b->doc, ST_NORMAL, "  wall                    %6.2f ms/t  100.0%%",
+                 wall);
+        doc_line(&b->doc, ST_NORMAL, "  host                    %6.2f ms/t  %5.1f%%",
+                 host, wall ? 100.0 * host / wall : 0);
+        if (dread > 0)
+            doc_line(&b->doc, ST_GRAY, "    of which: reads/staging  %6.2f ms/t",
+                     dread);
+        doc_line(&b->doc, ST_NORMAL, "  device wait             %6.2f ms/t  %5.1f%%",
+                 dwait, wall ? 100.0 * dwait / wall : 0);
+        if (upl > 0)
+            doc_line(&b->doc, ST_GRAY, "    of which: upload       %6.2f ms/t",
+                     upl);
+        if (rb > 0)
+            doc_line(&b->doc, ST_GRAY, "    of which: readback     %6.2f ms/t",
+                     rb);
+        if (sync > 0)
+            doc_line(&b->doc, ST_GRAY, "    of which: other sync   %6.2f ms/t",
+                     sync);
+        if (psync > 0 && t->profile == DS4_PROF_PROFILE_VERBOSE)
+            doc_line(&b->doc, ST_YELLOW, "    profiler stage sync    %6.2f ms/t"
+                     "  (verbose capture tax, p to lower)",
+                     psync);
+        if (ntok) {
+            const double link =
+                (tm->weight_transfer_ms.sum + tm->activation_transfer_ms.sum) / ntok;
+            doc_line(&b->doc, ST_GRAY, "  transfers (reference)   %6.2f ms/t "
+                     "   link time, concurrent with compute", link);
         }
-        /* The VRAM expert pool holds what the router actually selects, so its
-         * fill and cascade counters are the live answer to "is the cascade
-         * paying off", not just how much VRAM is left. */
-        {
-            const ds4_profiler_pool_stats *ps = ds4_profiler_expert_pool();
-            if (ps->valid) {
-                char pb[24];
-                ds4_profiler_format_bytes(pb, sizeof(pb), ps->bytes);
-                const double hit = ps->hit_lookups
-                    ? 100.0 * (double)ps->hit_hits / (double)ps->hit_lookups
-                    : 0.0;
-                doc_line(&br->doc, ST_NORMAL,
-                         "  vram pool %u/%u slots, %s, admit x%u",
-                         ps->slots_used, ps->slots_cap, pb, ps->admit_streak);
-                doc_line(&br->doc, ST_GRAY,
-                         "  hit %.1f%%, %llu admissions, %llu evictions",
-                         hit, (unsigned long long)ps->admissions,
-                         (unsigned long long)ps->evictions);
-                doc_line(&br->doc, ST_GRAY,
-                         "  %llu idle demotions, %llu deferred firsts",
-                         (unsigned long long)ps->idle_demotions,
-                         (unsigned long long)ps->deferred_first_sightings);
-            }
-        }
-        {
-            const ds4_profiler_spec_stats *ss = ds4_profiler_speculation();
-            if (ss->valid && ss->cycles) {
-                const double acc = ss->proposed
-                    ? 100.0 * (double)ss->accepted / (double)ss->proposed : 0.0;
-                const double per_cycle = (double)(ss->accepted + ss->cycles) /
-                                         (double)ss->cycles;
-                doc_line(&br->doc, ST_GRAY,
-                         "  %s x%u: %.2f tok/cycle, %.1f%% accepted",
-                         ss->dspark ? "dspark" : "mtp", ss->draft_width,
-                         per_cycle, acc);
-            }
-        }
-        doc_line(&bd->doc, ST_TITLE, " Devices and storage (live)");
+        doc_blocks(t, d, 1, 52);
+    }
+
+    /* Live devices and the one speculative-decoding line: where experts live
+     * belongs to the device-usage view, so the overview only watches whether
+     * the hardware is keeping up right now. */
+    {
+        tui_block *bd = block_alloc(t, 1, 46, 0);
+        doc_line(&bd->doc, ST_TITLE, " Devices (live)");
         for (int i = 0; i < v->dev_n; i++) {
             const ds4_prof_dev_state *dev = &v->dev[i];
             const char *name = dev->name;
@@ -1725,158 +1705,60 @@ static void build_overview(ds4_tui *t) {
                          dev->device, dev->util_pct, bu, bt, mem);
         }
         if (!v->dev_n) doc_line(&bd->doc, ST_GRAY, "  no device state reported");
-        doc_blocks(t, d, 2, 46);
+        const ds4_profiler_spec_stats *ss = ds4_profiler_speculation();
+        if (ss->valid && ss->cycles) {
+            const double acc = ss->proposed
+                ? 100.0 * (double)ss->accepted / (double)ss->proposed : 0.0;
+            const double per_cycle = (double)(ss->accepted + ss->cycles) /
+                                     (double)ss->cycles;
+            doc_line(&bd->doc, ST_GRAY,
+                     "  %s x%u: %.2f tok/cycle, %.1f%% accepted",
+                     ss->dspark ? "dspark" : "mtp", ss->draft_width,
+                     per_cycle, acc);
+        }
+        doc_blocks(t, d, 1, 46);
     }
 
 }
+
+
+static void build_record_detail(ds4_tui *t, tui_doc *d);
 
 static void build_tokens(ds4_tui *t) {
     tui_doc *d = &t->prof;
     doc_clear(d);
-    ds4_prof_view *v = t->view;
-    const int tiny = t->prof_rows < 14;
-    if (!tiny) {
-        doc_line(d, ST_TITLE, " Latest decode / prefill (always live)");
-        /* Two live records in two columns: on a wide pane they take one row and
-         * leave the row they saved to the list below. */
-        const ds4_prof_record_meta *ld = latest_kind(t, DS4_PREC_DECODE_TOKEN);
-        const ds4_prof_record_meta *lp = latest_kind(t, DS4_PREC_PREFILL_CHUNK);
-        if (!lp) lp = latest_kind(t, DS4_PREC_PREFILL_TOKEN);
-        tui_block *bd = block_alloc(t, 2, 40, 0);
-        tui_block *bp = block_alloc(t, 2, 40, 1);
-        if (ld) {
-            const char *hot = ld->hot_stage < (uint16_t)v->n_stages
-                ? v->stages[ld->hot_stage].label : "-";
-            if (bd->w >= 50)
-                doc_line(&bd->doc, ST_NORMAL,
-                         "  D #%llu %.2f ms %.2f t/s pos %d tok %u hot %s",
-                         (unsigned long long)ld->seq, ld->ms,
-                         ld->ms > 0 ? 1000.0 / ld->ms : 0, ld->pos,
-                         ld->token == UINT32_MAX ? 0 : ld->token, hot);
-            else
-                doc_line(&bd->doc, ST_NORMAL, "  D #%llu %.2f ms %.2f t/s",
-                         (unsigned long long)ld->seq, ld->ms,
-                         ld->ms > 0 ? 1000.0 / ld->ms : 0);
-        } else doc_line(&bd->doc, ST_GRAY, "  D no token yet");
-        if (lp) {
-            const double per = lp->n_tokens ? lp->ms / (double)lp->n_tokens : lp->ms;
-            if (bp->w >= 52)
-                doc_line(&bp->doc, ST_NORMAL,
-                         "  P #%llu %u tok %.2f ms %.2f ms/t %.2f t/s",
-                         (unsigned long long)lp->seq, lp->n_tokens, lp->ms, per,
-                         per > 0 ? 1000.0 / per : 0);
-            else
-                doc_line(&bp->doc, ST_NORMAL, "  P #%llu %u tok %.2f ms/t",
-                         (unsigned long long)lp->seq, lp->n_tokens, per);
-        } else doc_line(&bp->doc, ST_GRAY, "  P no chunk yet");
-        doc_blocks(t, d, 2, 40);
-        doc_line(d, ST_NORMAL, "");
-    }
-
-    const int ps = token_page_size(t);
-    int pages = t->list_n > 0 ? (t->list_n + ps - 1) / ps : 1;
-    if (t->page >= pages) t->page = pages - 1;
-    if (t->page < 0) t->page = 0;
-    if (t->new_count)
-        doc_line(d, ST_YELLOW, " Records [%s]  page %d/%d  +%d new - u to load",
-                 kind_filter_name(t), t->page + 1, pages, t->new_count);
-    else
-        doc_line(d, ST_TITLE, " Records [%s]  page %d/%d", kind_filter_name(t),
-                 t->page + 1, pages);
     if (t->list_n <= 0) {
         if (t->kind_filter != 2)
-            doc_line(d, ST_YELLOW, "  no %s records yet", kind_filter_name(t));
+            doc_line(d, ST_GRAY, "  no %s records yet", kind_filter_name(t));
         else
-            doc_line(d, ST_YELLOW, "  no records yet");
+            doc_line(d, ST_GRAY, "  no records yet");
         return;
     }
-    /* Three widths of the same row. Every column is padded, so the experts and
-     * util columns land under their header at any width instead of drifting
-     * with the length of the hot stage name; text is last and takes the rest.
-     * On a very wide pane the row also gains the step against the previous
-     * record of the same kind: a latency list is read for outliers, and an
-     * outlier is a jump, not a number. */
-    const int xwide = t->prof_cols >= 104;
-    const int wide = t->prof_cols >= 82;
-    const int mid = t->prof_cols >= 64;
-    if (xwide)
-        doc_line_wide(d, ST_GRAY,
-                      "  #    seq  k  pos       ms   ms/tok    delta  hot stage             "
-                      "pool/a/s/c       util  text");
-    else if (wide)
-        doc_line_wide(d, ST_GRAY,
-                      "  #    seq  k  pos       ms   ms/tok hot stage         "
-                      "pool/a/s/c       util  text");
-    else if (mid)
-        doc_line_wide(d, ST_GRAY,
-                      "  #    seq  k  pos      ms ms/tok hot stage        util");
-    else
-        doc_line_wide(d, ST_GRAY,
-                      "  #    seq   k  pos     ms ms/tok hot stage text");
-
-    int end = t->list_n - 1 - t->page * ps;
-    if (end < 0) end = t->list_n - 1;
-    int begin = end - ps + 1;
-    if (begin < 0) begin = 0;
-    /* Keep the selected record on the visible page. */
-    if (t->have_sel && t->sel >= 0 && t->sel < t->list_n) {
-        if (t->sel < begin || t->sel > end) {
-            const int target_page = (t->list_n - 1 - t->sel) / ps;
-            t->page = target_page;
-            if (t->page >= pages) t->page = pages - 1;
-            end = t->list_n - 1 - t->page * ps;
-            if (end < 0) end = t->list_n - 1;
-            begin = end - ps + 1;
-            if (begin < 0) begin = 0;
-        }
-    }
-    /* Resolve the selection once before rows are marked, so the highlighted
-     * row is the record the help card and the detail page describe. */
     (void)sel_meta(t);
-    t->sel_off_valid = 0;
-    for (int i = end; i >= begin; i--) {
-        const ds4_prof_record_meta *r = &t->list[i];
-        const int selected = t->have_sel ? (r->seq == t->sel_seq) : 0;
-        const char *stage = "";
-        if (r->hot_stage < (uint16_t)v->n_stages)
-            stage = v->stages[r->hot_stage].label;
-        const double per = r->n_tokens ? r->ms / (double)r->n_tokens : r->ms;
-        const unsigned char st = (unsigned char)(ST_NORMAL | (selected ? 0x80 : 0));
-        if (selected) { t->sel_off = d->len; t->sel_off_valid = 1; }
-        if (xwide) {
-            char dms[16] = "";
-            if (i > 0 && t->list[i - 1].kind == r->kind)
-                snprintf(dms, sizeof(dms), "%+.2f", r->ms - t->list[i - 1].ms);
-            doc_line_wide(d, st, "%s%4d #%5llu %c %4d %8.2f %7.3f %8s  %-20.20s "
-                          "pool %u/%u/%u/%u util %3u%%  %s",
-                          selected ? ">" : " ", i + 1,
-                          (unsigned long long)r->seq, kind_char(r->kind), r->pos,
-                          r->ms, per, dms, stage,
-                          r->experts_pool, r->experts_arena, r->experts_ssd,
-                          r->experts_cpu, r->util_max, r->text);
-        } else if (wide)
-            doc_line_wide(d, st, "%s%4d #%5llu %c %4d %8.2f %7.3f %-16.16s "
-                          "pool %u/%u/%u/%u util %3u%%  %s",
-                          selected ? ">" : " ", i + 1,
-                          (unsigned long long)r->seq, kind_char(r->kind), r->pos,
-                          r->ms, per, stage,
-                          r->experts_pool, r->experts_arena, r->experts_ssd,
-                          r->experts_cpu, r->util_max, r->text);
-        else if (mid)
-            doc_line_wide(d, st, "%s%4d #%5llu %c %4d %7.2f %6.3f %-14.14s util %3u%%",
-                          selected ? ">" : " ", i + 1,
-                          (unsigned long long)r->seq, kind_char(r->kind), r->pos,
-                          r->ms, per, stage, r->util_max);
-        else
-            doc_line_wide(d, st, "%s%4d %5llu %c %4d %5.2f %5.2f %s %s",
-                          selected ? ">" : " ", i + 1,
-                          (unsigned long long)r->seq, kind_char(r->kind), r->pos,
-                          r->ms, per, stage, r->text);
+    /* One record fills the pane: the newest by default, then the arrows walk
+     * history. There is no list to get lost in — the only navigation state is
+     * seq order, so the header computes distance from wherever the user is. */
+    uint64_t newest = 0;
+    int newest_i = -1;
+    for (int i = 0; i < t->list_n; i++)
+        if (t->list[i].seq > newest) { newest = t->list[i].seq; newest_i = i; }
+    const ds4_prof_record_meta *r = NULL;
+    int i = -1;
+    if (t->have_sel) {
+        for (int k = 0; k < t->list_n; k++)
+            if (t->list[k].seq == t->sel_seq) { r = &t->list[k]; i = k; break; }
     }
-    if (t->new_count)
-        doc_line(d, ST_YELLOW, "  %d newer record(s) hidden to keep this page readable; u to load",
-                 t->new_count);
+    if (!r) { i = newest_i; r = &t->list[i]; t->sel = i; t->sel_seq = r->seq; t->have_sel = 1; }
+    const int back = t->have_sel ? abs(i - newest_i) : 0;
+    doc_line(d, ST_TITLE, "  token detail  %c #%llu  %d newer   "
+             "\u2190/\u2192 walk  End newest  f filter:%s  u load",
+             kind_char(r->kind), (unsigned long long)r->seq, back,
+             kind_filter_name(t));
+    if (t->have_sel && (!t->detail_ready || t->detail.seq != t->sel_seq))
+        detail_open(t, t->sel_seq);
+    build_record_detail(t, d);
 }
+
 
 /* ---------------------------------------------------------------- timeline -- */
 
@@ -2338,11 +2220,14 @@ static void timeline_overlay_build(ds4_tui *t) {
              " +/- zooms the window, Left/Right pans it, 0 fits the token again");
 }
 
-static void build_detail(ds4_tui *t) {
-    tui_doc *d = &t->prof;
-    doc_clear(d);
+/* The record-detail body, rendered by the tokens view under its list (the
+ * former detail view merged there) and by `detail_open`-style selection. It
+ * writes into whatever doc it is given: the tokens view appends a separator
+ * band first, so it never clears the screen here. */
+static void build_record_detail(ds4_tui *t, tui_doc *d) {
     if (!t->detail_ready) {
-        doc_line(d, ST_YELLOW, " no record open (Enter on a record in view 2)");
+        doc_line(d, ST_GRAY, " no record selected (Up/Down or Left/Right walks "
+                 "the list)");
         return;
     }
     ds4_prof_record r = t->detail;
@@ -2485,13 +2370,54 @@ static void build_detail(ds4_tui *t) {
     const int exn = t->detail_expert_n;
     doc_line(d, ST_TITLE, " Expert uses (%d)", exn);
     if (exn) {
-        doc_line(d, ST_GRAY, "  layer expert source          from -> to        bytes");
+        /* Recency coloring: how many rows back this layer asked for the same
+         * expert (decoder rows = tokens; prefill rows = chunk positions).
+         * Grep-safety first, colour otherwise: capture may be off. */
+        const int rec_on = ds4_profiler_locality_enabled();
+        int lok = DS4_LOK_DECODE;
+        if (r.kind == DS4_PREC_PREFILL_CHUNK || r.kind == DS4_PREC_PREFILL_TOKEN)
+            lok = DS4_LOK_PREFILL;
+        unsigned bucket[6] = {0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < exn && rec_on; i++) {
+            const unsigned age =
+                (unsigned)ds4_profiler_locality_recency(lok, ex[i].layer,
+                                                        ex[i].expert);
+            if (age == 1) bucket[1]++;
+            else if (age == 2) bucket[2]++;
+            else if (age == 3) bucket[3]++;
+            else if (age == 4) bucket[4]++;
+            else if (age == 5) bucket[5]++;
+        }
+        doc_line(d, ST_GRAY,
+                 "  layer expert source          from -> to        bytes");
+        doc_line(d, ST_GRAY,
+                 "  row color = how many rows back this layer asked for the "
+                 "same expert");
+        doc_line(d, ST_GRAY,
+                 "  recency: cyan 1 | green 2 | yellow 3 | magenta 4 | blue 5 |"
+                 " plain older |");
+        doc_line(d, ST_GRAY,
+                 "  red = not reused recently (a fresh pick = likely cold "
+                 "fetch)");
         for (int i = 0; i < exn; i++) {
             static const char *src[] = {"VRAM", "host RAM", "SSD", "CPU"};
-            doc_line(d, ST_NORMAL, "  %5u %6u %-14s %4u -> %-3u %10u",
+            unsigned char st = ST_NORMAL;
+            if (rec_on) {
+                const int age = ds4_profiler_locality_recency(
+                    lok, ex[i].layer, ex[i].expert);
+                st = age == 1 ? ST_CYAN : age == 2 ? ST_GREEN
+                   : age == 3 ? ST_YELLOW : age == 4 ? ST_MAGENTA
+                   : age == 5 ? ST_BLUE : age == 0 ? ST_RED : ST_NORMAL;
+            }
+            doc_line(d, st, "  %5u %6u %-14s %4u -> %-3u %10u",
                      (unsigned)ex[i].layer, (unsigned)ex[i].expert,
                      ex[i].source < 4 ? src[ex[i].source] : "?",
                      ex[i].src_gpu, ex[i].dest_gpu, ex[i].bytes);
+        }
+        if (rec_on) {
+            doc_line(d, ST_GRAY,
+                     "  counts: 1 back %u, 2 %u, 3 %u, 4 %u, 5 %u",
+                     bucket[1], bucket[2], bucket[3], bucket[4], bucket[5]);
         }
     } else {
         doc_line(d, ST_GRAY, "  none recorded (streaming load did not trace this record)");
@@ -2677,95 +2603,211 @@ static void build_devices(ds4_tui *t) {
             vram_graph_row(&b->doc, &rows[r], total);
     }
     doc_blocks(t, d, 1, 42);
-}
 
-static void build_experts(ds4_tui *t) {
-    tui_doc *d = &t->prof;
-    doc_clear(d);
-    ds4_prof_view *v = t->view;
-    const ds4_profiler_stats *st = &v->stats;
+    /* Expert residency and routing: where the experts live right now and which
+     * ones the selected token fetched. Both numbers decide whether the next
+     * token pays a transfer, so they live beside the memory they run against.
+     * This used to be a separate view; it duplicated the overview and left
+     * the device summary without its working set. */
     const ds4_profiler_host_stats *hs = &v->host;
     uint64_t gpu_exp = 0;
     for (int i = 0; i < st->n_devices; i++) gpu_exp += st->dev[i].expert_count;
-    const uint64_t ram_exp = st->host_arena_capacity_bytes ? st->host_arena_experts
-                                                           : st->host_experts_resident;
+    const uint64_t ram_exp = st->host_arena_capacity_bytes
+        ? st->host_arena_experts : st->host_experts_resident;
     const uint64_t total = hs->total_experts;
     const uint64_t ssd = total > gpu_exp + ram_exp ? total - gpu_exp - ram_exp : 0;
-    doc_line(d, ST_TITLE, " Expert residency and routing");
-    /* Where the experts live and which ones this token routed to are two halves
-     * of the same question, so they share a row on a wide pane. */
-    tui_block *br = block_alloc(t, 2, 44, 0);
-    tui_block *bq = block_alloc(t, 2, 44, 1);
-    tui_doc *dr = &br->doc, *dq = &bq->doc;
-    doc_line(dr, ST_CYAN, " residency");
-    {
-        char be[24];
-        ds4_profiler_format_bytes(be, sizeof(be), hs->expert_bytes);
-        doc_line(dr, ST_NORMAL, "  total %llu  GPU %llu  RAM %llu  SSD %llu  %s/expert",
-                 (unsigned long long)total, (unsigned long long)gpu_exp,
-                 (unsigned long long)ram_exp, (unsigned long long)ssd, be);
-    }
+    tui_block *br = block_alloc(t, 2, 46, 0);
+    tui_block *bq = block_alloc(t, 2, 46, 1);
+    doc_line(&br->doc, ST_TITLE, " Expert residency");
+    doc_line(&br->doc, ST_NORMAL, "  %llu experts: %llu GPU, %llu RAM, %llu SSD",
+             (unsigned long long)total, (unsigned long long)gpu_exp,
+             (unsigned long long)ram_exp, (unsigned long long)ssd);
     for (int i = 0; i < st->n_devices; i++) {
         const ds4_profiler_device *dev = &st->dev[i];
         char bb[24];
         ds4_profiler_format_bytes(bb, sizeof(bb), dev->expert_bytes);
-        if (br->w >= 62)
-            doc_line(dr, ST_NORMAL, "  tier %d  %-24.24s residents %u  bytes %s  type %s",
-                     i, dev->name, dev->expert_count, bb,
-                     dev->expert_type[0] ? dev->expert_type : "-");
-        else
-            doc_line(dr, ST_NORMAL, "  tier %d  %-24.24s %u residents  %s",
-                     i, dev->name, dev->expert_count, bb);
+        doc_line(&br->doc, ST_NORMAL, "  tier %d  %-24.24s residents %u  %s%s%s",
+                 i, dev->name, dev->expert_count, bb,
+                 dev->expert_type[0] ? "  type " : "",
+                 dev->expert_type[0] ? dev->expert_type : "");
     }
     if (st->host_arena_capacity_bytes) {
+        /* Pinned memory cannot be reclaimed, so the pin is sized once up
+         * front and filled lazily: "reserved" and "filled" are different
+         * numbers. Zero admissions next to free slots reads as a stuck arena,
+         * so name the one intended case: a full preload leaves no room. */
         char bu[24], bc[24];
         ds4_profiler_format_bytes(bu, sizeof(bu), st->host_arena_used_bytes);
         ds4_profiler_format_bytes(bc, sizeof(bc), st->host_arena_capacity_bytes);
-        doc_line(dr, ST_NORMAL, "  host arena %s reserved, %s filled  %llu experts",
-                 bc, bu, (unsigned long long)st->host_arena_experts);
-        doc_line(dr, ST_GRAY, "  hits %llu  misses %llu  admissions %llu  evictions %llu",
+        doc_line(&br->doc, ST_NORMAL, "  pinned host arena %s reserved", bc);
+        doc_line(&br->doc, ST_NORMAL, "  filled %s, %llu experts", bu,
+                 (unsigned long long)st->host_arena_experts);
+        doc_line(&br->doc, ST_GRAY,
+                 "  hits %llu  misses %llu  admissions %llu  evictions %llu",
                  (unsigned long long)st->host_arena_hits,
                  (unsigned long long)st->host_arena_misses,
                  (unsigned long long)st->host_arena_admissions,
                  (unsigned long long)st->host_arena_evictions);
+        if (!st->host_arena_admission)
+            doc_line(&br->doc, ST_GRAY,
+                     "  admission off: the preload filled the pin");
     }
-    doc_line(dq, ST_TITLE, " Routing in the selected token");
+    /* The VRAM expert pool holds what the router actually selects; its fill
+     * and cascade counters are the live answer to "is the pool paying off". */
+    {
+        const ds4_profiler_pool_stats *ps = ds4_profiler_expert_pool();
+        if (ps->valid) {
+            char pb[24];
+            ds4_profiler_format_bytes(pb, sizeof(pb), ps->bytes);
+            const double hit = ps->hit_lookups
+                ? 100.0 * (double)ps->hit_hits / (double)ps->hit_lookups
+                : 0.0;
+            doc_line(&br->doc, ST_NORMAL, "  vram pool %u/%u slots, %s, admit x%u",
+                     ps->slots_used, ps->slots_cap, pb, ps->admit_streak);
+            doc_line(&br->doc, ST_GRAY,
+                     "  hit %.1f%%, %llu admissions, %llu evictions",
+                     hit, (unsigned long long)ps->admissions,
+                     (unsigned long long)ps->evictions);
+            doc_line(&br->doc, ST_GRAY,
+                     "  ladder victims 3-idle %llu, 2-idle %llu, 1-idle %llu"
+                     " (refusals %llu)",
+                     (unsigned long long)ps->evictions_idle3,
+                     (unsigned long long)ps->evictions_idle2,
+                     (unsigned long long)ps->evictions_idle1,
+                     (unsigned long long)ps->ladder_refused);
+            doc_line(&br->doc, ST_GRAY,
+                     "  %llu 3-idle demoted, %llu deferred firsts",
+                     (unsigned long long)ps->idle_demotions,
+                     (unsigned long long)ps->deferred_first_sightings);
+        }
+    }
+    doc_line(&bq->doc, ST_TITLE, " Routing in the selected token");
     const ds4_prof_record_meta *m = sel_meta(t);
     if (!m) {
-        doc_line(dq, ST_GRAY, "  select a token in view 2");
-        doc_blocks(t, d, 2, 44);
+        doc_line(&bq->doc, ST_GRAY,
+                 "  select a token in the tokens view (keys 1..3, then arrows)");
+    } else {
+        ds4_prof_expert_trace *ex =
+            m->experts ? malloc((size_t)m->experts * sizeof(*ex)) : NULL;
+        const int exn =
+            ex ? ds4_profiler_record_experts(m->seq, ex, (int)m->experts) : 0;
+        doc_line(&bq->doc, ST_GRAY, "  %s #%llu, %d expert uses",
+                 kind_short(m->kind), (unsigned long long)m->seq, exn);
+        for (int i = 0; i < exn; i++) {
+            static const char *src[] = {"VRAM", "host RAM", "SSD", "CPU"};
+            char bb[24];
+            ds4_profiler_format_bytes(bb, sizeof(bb), ex[i].bytes);
+            if (bq->w >= 56)
+                doc_line(&bq->doc, ST_NORMAL,
+                         "  layer %3u expert %3u  %-8s  tier %u -> %u  %s",
+                         (unsigned)ex[i].layer, (unsigned)ex[i].expert,
+                         ex[i].source < 4 ? src[ex[i].source] : "?",
+                         ex[i].src_gpu, ex[i].dest_gpu, bb);
+            else
+                doc_line(&bq->doc, ST_NORMAL, "  L%u e%u %-8s tier %u -> %u %s",
+                         (unsigned)ex[i].layer, (unsigned)ex[i].expert,
+                         ex[i].source < 4 ? src[ex[i].source] : "?",
+                         ex[i].src_gpu, ex[i].dest_gpu, bb);
+        }
+        free(ex);
+    }
+    doc_blocks(t, d, 2, 46);
+}
+
+static void build_metrics(ds4_tui *t) {
+    tui_doc *d = &t->prof;
+    doc_clear(d);
+    if (!ds4_profiler_locality_enabled()) {
+        doc_line(d, ST_TITLE, " expert traffic");
+        doc_line(d, ST_NORMAL, "  capture is off this run.");
+        doc_line(d, ST_GRAY,
+                 "  restart with DS4_EXPERT_METRICS=1 to record router picks");
         return;
     }
-    ds4_prof_expert_trace *ex = m->experts ? malloc((size_t)m->experts * sizeof(*ex)) : NULL;
-    const int exn = ex ? ds4_profiler_record_experts(m->seq, ex, (int)m->experts) : 0;
-    doc_line(dq, ST_GRAY, "  %s #%llu, %d expert uses", kind_short(m->kind),
-             (unsigned long long)m->seq, exn);
-    for (int i = 0; i < exn; i++) {
-        static const char *src[] = {"VRAM", "host RAM", "SSD", "CPU"};
-        char bb[24];
-        ds4_profiler_format_bytes(bb, sizeof(bb), ex[i].bytes);
-        if (bq->w >= 56)
-            doc_line(dq, ST_NORMAL, "  layer %3u expert %3u  %-8s  tier %u -> %u  %s",
-                     (unsigned)ex[i].layer, (unsigned)ex[i].expert,
-                     ex[i].source < 4 ? src[ex[i].source] : "?",
-                     ex[i].src_gpu, ex[i].dest_gpu, bb);
-        else
-            doc_line(dq, ST_NORMAL, "  L%u e%u %-8s tier %u -> %u %s",
-                     (unsigned)ex[i].layer, (unsigned)ex[i].expert,
-                     ex[i].source < 4 ? src[ex[i].source] : "?",
-                     ex[i].src_gpu, ex[i].dest_gpu, bb);
+    /* Novice-first: one paragraph of context, then every block carries its
+     * own plain-language reading. Jargon stays only where it names a knob. */
+    doc_line(d, ST_TITLE, " expert traffic — would a small cache help?");
+    doc_line(d, ST_GRAY,
+             "  How the model works: every token, at every layer, routes work "
+             "to 6 of 256 expert modules. A module's ~6.75 MiB of weights must "
+             "be in memory before its work runs; if it is not, it is fetched "
+             "over the card link. This section asks: if we cached the experts "
+             "used by recent tokens, how many of those fetches disappear?");
+    static const struct { int kind; const char *name; const char *why; } kinds[3] = {
+        { DS4_LOK_DECODE,  "decode",  "each token answers: how often do nearby "
+                                   "tokens ask for the same experts?" },
+        { DS4_LOK_PREFILL, "prefill", "each prompt chunk answers the same "
+                                      "question, row by row" },
+        { DS4_LOK_VERIFY,  "verify",  "the same, for draft-verify batches" },
+    };
+    for (int i = 0; i < 3; i++) {
+        ds4_prof_locality L;
+        ds4_profiler_locality_stats(kinds[i].kind, &L);
+        if (i) doc_line(d, ST_NORMAL, "");
+        if (L.selections == 0) {
+            if (i == 0) doc_line(d, ST_GRAY, "  (waiting for the first token...)");
+            else doc_line(d, ST_GRAY, "  %s: no rows this run", kinds[i].name);
+            continue;
+        }
+        doc_line(d, ST_NORMAL, "  %s — %u picks so far", kinds[i].name,
+                 (unsigned)L.selections);
+        /* Repeat rate: the core stickiness fact, no cache vocabulary. */
+        doc_line(d, ST_GRAY, "  1. how often a token repeats its neighbour's experts "
+                 "(all 43 layers together):");
+        for (int k = 0; k < 5; k++) {
+            const double v = L.lk[k];
+            char bar[21];
+            const int fill = (int)(v * 20.0 + 0.5);
+            for (int b = 0; b < 20; b++) bar[b] = b < fill ? '#' : '.';
+            bar[20] = 0;
+            doc_line(d, ST_NORMAL, "    vs %d token%s back   %s %5.1f%%",
+                     k + 1, k ? "s" : "", bar, v);
+        }
+        doc_line(d, ST_GRAY,
+                 "  2. hit rate a per-layer cache would actually get: the share "
+                 "of picks it could serve without a fetch. The two sizes: %u = "
+                 "the size the engine's GPU hot-cache uses today (14%% of 256); "
+                 "%u = a 20%%-of-pool 'what if we spent more' point",
+                 (unsigned)L.caps[0], (unsigned)L.caps[1]);
+        doc_line(d, ST_NORMAL, "    cache the %u most-used        %5.1f%%",
+                 (unsigned)L.caps[0], L.hits_static);
+        doc_line(d, ST_GRAY, "      (fixed list, rebuilt slowly as counts change)");
+        doc_line(d, ST_NORMAL, "    cache the %u most-recent      %5.1f%%",
+                 (unsigned)L.caps[0], L.hits_lru[0]);
+        doc_line(d, ST_NORMAL, "    cache the %u most-recent      %5.1f%%",
+                 (unsigned)L.caps[1], L.hits_lru[1]);
+        doc_line(d, ST_GRAY,
+                 "      (a sliding window: keeps what recent tokens used, evicts "
+                 "the stale; in this run it needed to load %.1f expert%s per "
+                 "100 picks at size %u)",
+                 L.admissions_lru[1],
+                 L.admissions_lru[1] >= 2.0 ? "s" : "", (unsigned)L.caps[1]);
+        doc_line(d, ST_NORMAL, "    never cacheable           %5.1f%%   "
+                 "<- experts nobody's list helped; always fetched",
+                 L.pct_neither);
+        doc_line(d, ST_GRAY,
+                 "  reading: the top-%u list alone serves %.1f%% of all picks; "
+                 "following recency instead is close (%.1f%%) but doubles as "
+                 "churn; bigger recency cache (%u) beats it by %.1f points — "
+                 "worth it only where expert fashion changes a lot.",
+                 (unsigned)L.caps[0], L.hits_static, L.hits_lru[0],
+                 (unsigned)L.caps[1],
+                 L.hits_lru[1] > L.hits_static
+                     ? L.hits_lru[1] - L.hits_static : 0.0);
     }
-    free(ex);
-    doc_blocks(t, d, 2, 44);
+    doc_line(d, ST_NORMAL, "");
+    doc_line(d, ST_GRAY,
+             "  decode and prefill disagree on purpose: decode drifts as the "
+             "conversation evolves (recency wins), a prompt chunk's picks are "
+             "stable (the fixed most-used list wins).");
 }
 
 static void build_profiler(ds4_tui *t) {
     t->blk_n = 0;   /* blocks are per-frame scratch; a view may return early */
     switch (t->pv) {
     case PV_TOKENS: build_tokens(t); break;
-    case PV_DETAIL: build_detail(t); break;
     case PV_DEVICES: build_devices(t); break;
-    case PV_EXPERTS: build_experts(t); break;
+    case PV_METRICS: build_metrics(t); break;
     default: build_overview(t); break;
     }
 }
@@ -2788,31 +2830,28 @@ static void build_help(ds4_tui *t) {
     switch (t->pv) {
     case PV_TOKENS:
         para_put(d, ST_GRAY,
-                 "One record per decoded token (D) or prefill chunk (P), newest "
-                 "first. The list is frozen while generating so it cannot slide "
-                 "under the reader; u loads what arrived since. Hot stage is the "
-                 "largest measured stage of the selected record, not a "
-                 "measurement of its own.");
-        if (t->view) {
-            const ds4_prof_record_meta *m = sel_meta(t);
-            if (m && m->hot_stage < (uint16_t)t->view->n_stages)
-                doc_line(d, ST_NORMAL, " %s = %s",
-                         t->view->stages[m->hot_stage].label,
-                         t->view->stages[m->hot_stage].hint);
-        }
-        break;
-    case PV_DETAIL:
+                 "One record per decoded token (D) or prefill chunk (P). This "
+                 "view is a single detail page: it always holds one record — "
+                 "the newest by default — and shows that record's counters, "
+                 "timeline, per-stage cost, devices, expert uses and events. "
+                 "Left/Right step one record older/newer (the page then stops "
+                 "following the run); End resumes following the newest; Enter "
+                 "re-opens the current record with fresh events and a cleared "
+                 "scroll; Esc/Esc without a selection goes back to the "
+                 "overview. Hot stage is the largest measured stage of the "
+                 "shown record, not a measurement of its own.");
         para_put(d, ST_GRAY,
-                 "The same structure as the overview, filled from one record: "
-                 "wall, stage sum and share, then the cost table with the same "
-                 "categories and columns, every number per token, and each row's "
+                 "The detail numbers follow the overview's shape: wall, stage "
+                 "sum and share, then the cost table with the same categories and columns,"
+                 " every number per token, and each row's "
                  "share of this record. Total = CPU launch time + device wait, "
                  "so a stage never hides what its own launch cost. Stage times "
                  "are per-device wall clock and one record runs on two GPUs at "
                  "once, so their sum can exceed the record wall; the residual is "
                  "sampling, detokenising and the gaps between stages. Expert uses "
                  "show where a weight lived (source) and the device that ran it "
-                 "(from -> to).");
+                 "(from -> to). Per-stage rows exist only in the verbose "
+                 "profile (p).");
         para_put(d, ST_GRAY,
                  "The timeline is the same record as a picture. host is the CPU "
                  "launching a stage, gpuN is a device window the host waited "
@@ -2833,7 +2872,7 @@ static void build_help(ds4_tui *t) {
                  "complement of it against the record wall. A CPU blocked inside "
                  "a sync it just issued is overlap, not loss, so it is not a "
                  "cause: what a faster token needs is the biggest cause to "
-                 "shrink. Capture is on for this view and every stage boundary "
+                 "shrink. In the verbose profile every stage boundary "
                  "syncs, so the figures are a floor; the device window also ends "
                  "with any copy queued before it, which is why a transfer-bound "
                  "token still shows device busy time. t opens it full width, "
@@ -2871,18 +2910,18 @@ static void build_help(ds4_tui *t) {
                  "later tiers are caches. The GPU number is the nvidia-smi/NVML "
                  "index (PCI bus order), so it need not match the tier number or "
                  "the CUDA ordinal used internally.");
-        break;
-    case PV_EXPERTS:
         para_put(d, ST_GRAY,
-                 "Every expert lives in exactly one tier: VRAM on a GPU, the "
-                 "pinned host arena in RAM, or the SSD. Routing lists, for the "
-                 "selected token, where each expert was read from and where it "
-                 "ran. Arena hits were served from RAM, admissions are misses "
-                 "that took an empty slot, evictions reclaim a slot when full. "
-                 "The pin is reserved once at start-up and filled from the preload "
-                 "and from live misses until it is full; admission off means the "
-                 "preload already filled it, so free slots only remain when nothing "
-                 "missed both VRAM and the arena.");
+                 "Under the memory bands: expert residency and routing. Every "
+                 "expert lives in exactly one tier: VRAM on a GPU, the pinned "
+                 "host arena in RAM, or the SSD. Arena hits were served from "
+                 "RAM, admissions are misses that took an empty slot, evictions "
+                 "reclaim a slot when full. The pin is reserved once at "
+                 "start-up and filled from the preload and from live misses "
+                 "until it is full; admission off means the preload already "
+                 "filled it, so free slots only remain when nothing missed both "
+                 "VRAM and the arena. The routing side follows the token "
+                 "selected in the tokens view: where each expert was read from "
+                 "and where it ran.");
         break;
     default:
         para_put(d, ST_GRAY,
@@ -2893,9 +2932,34 @@ static void build_help(ds4_tui *t) {
                  "transfer and wait rows run at the same time as the compute rows, "
                  "so it measures work done, not time waited; every share below is "
                  "of its own kind's stage sum, and a column never adds up to the "
-                 "wall. A live strip is one series ending at the newest token, "
-                 "and the number beside its label is that newest value. Capture "
-                 "(p) serialises the GPU, so rates read low while it is on.");
+                 "wall. The cost-of-one-token block is different: it is built "
+                 "from counters that exist at every profile level, its rows sum "
+                 "to the wall exactly (host + device wait), the indented rows "
+                 "subdivide the row above, and the transfer row is a reference "
+                 "because link time overlaps compute. Per-stage tables need the "
+                 "verbose profile, which pays a device sync per boundary; p "
+                 "cycles basic (rates only), advanced (full records, no stage "
+                 "syncs) and verbose.");
+        break;
+    case PV_METRICS:
+        para_put(d, ST_GRAY,
+                 "Routing facts in plain words: the router's own picks, recorded ""where the engine reads them, before any cache plays a role. The "
+                 "view answers one question: if the engine cached the experts "
+                 "a few recent tokens used (36 of 256 per layer, or 51), what "
+                 "share of its fetches would disappear, and should that small "
+                 "cache be a fixed most-used list or a moving recently-used "
+                 "window? Block 1 (repeat rate) is stickiness: how often "
+                 "consecutive tokens reuse each other's experts, per layer. "
+                 "Block 2 (hit rate) is what a small cache would actually "
+                 "cover. Never cacheable is what no list of this size can "
+                 "cover - it must always be fetched. Decode and prefill are "
+                 "shown separately because they disagree: decode drifts with "
+                 "the conversation, a prompt chunk is stable, so the recency "
+                 "cache pays off only on decode. The simulator is an upper "
+                 "bound: it ignores tiers, weights and timing, so compare "
+                 "with the engine's own pool hit numbers before claiming a "
+                 "win. Capture is env-gated (DS4_EXPERT_METRICS=1) and "
+                 "resets with the profiler (r).");
         break;
     }
     doc_line(d, ST_NORMAL, "");
@@ -2903,19 +2967,19 @@ static void build_help(ds4_tui *t) {
     doc_line(d, ST_GRAY, "profiler keys need the profiler pane focused (Alt-2).");
     doc_line(d, ST_NORMAL, "Tab / Shift-Tab   cycle the four panes");
     doc_line(d, ST_NORMAL, "Alt-1 .. Alt-4    chat, profiler, console, help");
-    doc_line(d, ST_NORMAL, "Up / Down         move the row cursor");
-    doc_line(d, ST_NORMAL, "PgUp / PgDn       scroll the pane; the cursor never blocks it");
-    doc_line(d, ST_NORMAL, "Home / End        cursor to the first / last row");
-    doc_line(d, ST_NORMAL, "1 .. 5            overview, tokens, detail, devices, experts");
-    doc_line(d, ST_NORMAL, "Enter             open the selected token or chunk");
-    doc_line(d, ST_NORMAL, "Esc               detail back to the list; leave help/console");
-    doc_line(d, ST_NORMAL, "t (detail)        floating timeline: full width, Esc closes");
+    doc_line(d, ST_NORMAL, "Up / Down  PgUp/PgDn  scroll the pane");
+    doc_line(d, ST_NORMAL, "Home / End        top of the view; tokens view resumes newest");
+    doc_line(d, ST_NORMAL, "1 .. 4            overview, tokens+detail, device usage, expert locality");
+    doc_line(d, ST_NORMAL, "Left / Right      older / newer record in the tokens view");
+    doc_line(d, ST_NORMAL, "Enter             re-open the selected record (tokens view)");
+    doc_line(d, ST_NORMAL, "Esc               back to the overview; leave help/console");
+    doc_line(d, ST_NORMAL, "t (tokens)        floating timeline: full width, Esc closes");
     doc_line(d, ST_NORMAL, "  + / - / arrows  zoom the timeline window, 0 fits it again");
     doc_line(d, ST_NORMAL, "f                 record filter: decode, prefill, all");
     doc_line(d, ST_NORMAL, "[ / ]             newer / older page of records");
     doc_line(d, ST_NORMAL, "u                 load records created while generating");
     doc_line(d, ST_NORMAL, "g / G             jump to the start / end");
-    doc_line(d, ST_NORMAL, "p                 stage capture on / off");
+    doc_line(d, ST_NORMAL, "p                 profile level: basic / advanced / verbose");
     doc_line(d, ST_NORMAL, "r                 reset the profiler aggregates");
     doc_line(d, ST_NORMAL, "Ctrl-B            breakpoints: pause after each token/chunk");
     doc_line(d, ST_NORMAL, "Space / c / b     continue; b also drops breakpoints");
@@ -2931,7 +2995,7 @@ static void build_help(ds4_tui *t) {
     para_put(d, ST_GRAY,
              " A row wider than its pane slides sideways while it is the selected "
              "row, and returns to column 0 when it is not.");
-    if (t->pv == PV_DETAIL && t->view && t->detail_ready && t->detail.stage_n) {
+    if (t->pv == PV_TOKENS && t->view && t->detail_ready && t->detail.stage_n) {
         doc_line(d, ST_NORMAL, "");
         doc_line(d, ST_TITLE, " what each recorded operation means");
         for (uint32_t i = 0; i < t->detail.stage_n; i++) {
@@ -3010,8 +3074,8 @@ void ds4_tui_redraw(ds4_tui *t) {
 
     draw_box_top(&t->scr, 0, 0, chat_w, "chat  [1]", t->focus == DS4_TUI_CHAT);
     char ptitle[80];
-    snprintf(ptitle, sizeof(ptitle), "profiler [2] %s%s%s%s", view_name(t->pv),
-             t->granular ? " *" : "",
+    snprintf(ptitle, sizeof(ptitle), "profiler [2] %s · %s%s%s", view_name(t->pv),
+             profile_name(t->profile),
              t->breakpoints ? " BP" : "",
              t->new_count ? " +" : "");
     draw_box_top(&t->scr, prof_x, 0, prof_w, ptitle, t->focus == DS4_TUI_PROFILER);
@@ -3129,7 +3193,7 @@ void ds4_tui_redraw(ds4_tui *t) {
     }
 
     screen_printf(&t->scr, rows - 1, 0, ST_GRAY,
-                  " Tab/Shift-Tab pane | PgUp/PgDn scroll | 1-5 views | Ctrl-B BP %s | p capture | ? help",
+                  " Tab/Shift-Tab pane | PgUp/PgDn scroll | 1-4 views | Ctrl-B BP %s | p level | ? help",
                   t->breakpoints ? "ON" : "off");
 
     screen_flush(&t->scr, input_y + 1,
@@ -3346,34 +3410,7 @@ static void scroll_focus(ds4_tui *t, int delta) {
     t->dirty = 1;
 }
 
-static void prof_select(ds4_tui *t, int delta) {
-    if (t->list_n <= 0) return;
-    if (!t->have_sel) { t->sel = t->list_n - 1; t->have_sel = 1; }
-    t->sel += delta;
-    if (t->sel < 0) t->sel = 0;
-    if (t->sel >= t->list_n) t->sel = t->list_n - 1;
-    t->sel_seq = t->list[t->sel].seq;
-    if (t->pv == PV_TOKENS) {
-        const int ps = token_page_size(t);
-        t->page = (t->list_n - 1 - t->sel) / ps;
-    }
-    t->dirty = 1;
-}
 
-static void prof_page_move(ds4_tui *t, int older) {
-    if (t->list_n <= 0) return;
-    const int ps = token_page_size(t);
-    const int pages = (t->list_n + ps - 1) / ps;
-    t->page += older ? 1 : -1;
-    if (t->page < 0) t->page = 0;
-    if (t->page >= pages) t->page = pages - 1;
-    /* Keep the selection on the page the user is reading. */
-    const int end = t->list_n - 1 - t->page * ps;
-    t->sel = end < 0 ? 0 : end;
-    t->sel_seq = t->list[t->sel].seq;
-    t->have_sel = 1;
-    t->dirty = 1;
-}
 
 /* The focused pane's document, cursor and width. The profiler in the tokens
  * view has no free cursor: its rows are records and Up/Down pick one, so the
@@ -3603,6 +3640,35 @@ static void copy_prof_all(ds4_tui *t) {
     free(full.wrap);
 }
 
+/* Walk the token-detail record by adjacency in seq order: the pointer moved
+ * sel without moving sel_seq before, so sel_meta() resolved the new index
+ * right back — the arrows were navigating nothing. Direction is derived from
+ * the neighbours' seqs, so no list-ordering assumption is needed. */
+static void tokens_step(ds4_tui *t, int older) {
+    if (t->list_n <= 0 || !t->have_sel) { list_refresh(t, 1); if (t->list_n <= 0) return; }
+    uint64_t cur = t->sel_seq;
+    uint64_t want = 0;
+    int found = 0;
+    for (int i = 0; i < t->list_n; i++) {
+        const uint64_t s = t->list[i].seq;
+        if (older) {
+            if (s >= cur) continue;
+            if (!found || s > want) { want = s; found = 1; }
+        } else {
+            if (s <= cur) continue;
+            if (!found || s < want) { want = s; found = 1; }
+        }
+    }
+    if (!found) {
+        if (!older) t->token_follow = 1;   /* already at the newest: resume live */
+        return;
+    }
+    t->token_follow = older ? 0 : t->token_follow;
+    t->sel_seq = want;
+    t->have_sel = 1;
+    t->dirty = 1;
+}
+
 static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
     /* Global pane switching. */
     if (k == K_TAB || k == K_STAB) {
@@ -3695,11 +3761,32 @@ static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
 
     if (t->focus == DS4_TUI_PROFILER) {
         if (k == K_LEFT || k == K_ESC) {
-            if (t->pv == PV_DETAIL) { t->pv = PV_TOKENS; t->dirty = 1; }
+            if (t->pv == PV_TOKENS) {
+                tokens_step(t, 1);   /* one record older; the detail follows */
+                if (k == K_ESC && !t->token_follow) return;
+                if (k == K_ESC) { t->pv = PV_OVERVIEW; t->dirty = 1; }
+            } else if (t->pv != PV_OVERVIEW) {
+                t->pv = PV_OVERVIEW;
+                t->dirty = 1;
+            }
+            return;
+        }
+        if (k == K_RIGHT) {
+            if (t->pv == PV_TOKENS) tokens_step(t, 0);
+            return;
+        }
+        if (k == K_END) {
+            if (t->pv == PV_TOKENS) {
+                t->token_follow = 1;   /* snap live to the newest record */
+                t->dirty = 1;
+            }
             return;
         }
         if (k == K_ENTER) {
             if (t->pv == PV_TOKENS) {
+                /* Enter re-opens the selected record: fresh events/experts
+                 * snapshot, reset scroll. Same key the old detail view used,
+                 * now meaning "reload this one". */
                 const ds4_prof_record_meta *m = sel_meta(t);
                 if (m) detail_open(t, m->seq);
             }
@@ -3707,7 +3794,7 @@ static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
         }
         if (k >= K_CHAR && ulen == 1) {
             char c = utf8[0];
-            if (c >= '1' && c <= '5') {
+            if (c >= '1' && c <= '4') {
                 t->pv = (prof_view)(c - '1');
                 t->prof_scroll = 0;
                 t->cur_prof = -1;
@@ -3716,16 +3803,8 @@ static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
                 t->cur_help = -1;   /* the card now explains another view */
                 t->help_top = 0;
                 if (t->pv == PV_TOKENS) {
-                    t->list_frozen = 1;
+                    t->token_follow = 1;   /* entering the view: newest record */
                     list_refresh(t, 1);
-                    const int ps = token_page_size(t);
-                    if (t->list_n > 0 && t->have_sel)
-                        t->page = (t->list_n - 1 - t->sel) / ps;
-                    else
-                        t->page = 0;
-                } else if (t->pv == PV_DETAIL) {
-                    const ds4_prof_record_meta *m = sel_meta(t);
-                    if (m) detail_open(t, m->seq);
                 }
                 t->dirty = 1;
                 return;
@@ -3746,29 +3825,30 @@ static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
                 return;
             }
             if (c == 'u') {
-                t->list_frozen = 1;
                 list_refresh(t, 1);
-                ds4_tui_log(t, 0, "record list refreshed (%d entries)", t->list_n);
+                ds4_tui_log(t, 0, "records refreshed (%d shown)", t->list_n);
                 t->dirty = 1;
                 return;
             }
-            if (c == '[') { prof_page_move(t, 1); return; }
-            if (c == ']') { prof_page_move(t, -1); return; }
+            if (c == '[') { scroll_focus(t, -10); return; }
+            if (c == ']') { scroll_focus(t, 10); return; }
             if (c == 'p') {
-                ds4_tui_set_granular(t, !t->granular);
-                ds4_tui_log(t, 1, "stage capture %s", t->granular ? "on" : "off");
+                ds4_prof_profile_level lv = (ds4_prof_profile_level)(t->profile + 1);
+                if (lv > DS4_PROF_PROFILE_VERBOSE) lv = DS4_PROF_PROFILE_BASIC;
+                ds4_tui_set_profile(t, lv);
                 t->dirty = 1;
                 return;
             }
             if (c == 'r') {
                 ds4_profiler_reset_timing();
+                ds4_profiler_reset_locality();
                 t->h_n = 0;
                 t->h_head = 0;
                 ds4_tui_log(t, 0, "profiler aggregates reset");
                 t->dirty = 1;
                 return;
             }
-            if (c == 't' && t->pv == PV_DETAIL) {
+            if (c == 't' && t->pv == PV_TOKENS) {
                 t->tl_open = 1;
                 t->tl_scroll = 0;
                 t->tl_v0_us = 0;
@@ -3785,37 +3865,18 @@ static void handle_key(ds4_tui *t, tui_key k, const char *utf8, size_t ulen) {
                 return;
             }
         }
-        if (k == K_UP) {
-            if (t->pv == PV_TOKENS) prof_select(t, 1);
-            else cursor_move(t, -1);
-            return;
-        }
-        if (k == K_DOWN) {
-            if (t->pv == PV_TOKENS) prof_select(t, -1);
-            else cursor_move(t, 1);
-            return;
-        }
-        if (k == K_PGUP) {
-            if (t->pv == PV_TOKENS) prof_page_move(t, 1);
-            else scroll_focus(t, -10);
-            return;
-        }
-        if (k == K_PGDN) {
-            if (t->pv == PV_TOKENS) prof_page_move(t, -1);
-            else scroll_focus(t, 10);
-            return;
-        }
-        if (k == K_HOME) {
-            if (t->pv == PV_TOKENS && t->list_n > 0) {
-                const int ps = token_page_size(t);
-                t->page = (t->list_n + ps - 1) / ps - 1;
-                t->dirty = 1;
-            } else cursor_edge(t, 0);
-            return;
-        }
+        /* One detail page at a time now: the pane has no record cursor, so
+         * every scroll-ish key scrolls and record walking stays on Left/Right,
+         * where it belongs. */
+        if (k == K_UP) { scroll_focus(t, -1); return; }
+        if (k == K_DOWN) { scroll_focus(t, 1); return; }
+        if (k == K_PGUP) { scroll_focus(t, -10); return; }
+        if (k == K_PGDN) { scroll_focus(t, 10); return; }
+        if (k == K_HOME) { t->prof_scroll = 0; t->dirty = 1; return; }
         if (k == K_END) {
-            if (t->pv == PV_TOKENS) { t->page = 0; t->dirty = 1; }
-            else cursor_edge(t, 1);
+            if (t->pv == PV_TOKENS) t->token_follow = 1;
+            else t->prof_scroll = 1 << 20;
+            t->dirty = 1;
             return;
         }
         return;
@@ -4014,7 +4075,8 @@ ds4_tui *ds4_tui_create(void) {
     t->focus = DS4_TUI_CHAT;
     t->chat_follow = 1;
     t->msg_follow = 1;
-    t->granular = 1;
+    t->profile = DS4_PROF_PROFILE_ADVANCED;
+    ds4_profiler_set_profile(DS4_PROF_PROFILE_ADVANCED);
     t->pv = PV_OVERVIEW;
     /* A slow software-rendered terminal wants fewer full frames; the frame
      * diff makes each one cheap, but the emulator still pays per frame. */
@@ -4207,14 +4269,22 @@ void ds4_tui_set_interrupt(ds4_tui *t, int (*requested)(void *),
     t->irq_ud = ud;
 }
 
-void ds4_tui_set_granular(ds4_tui *t, int on) {
+void ds4_tui_set_profile(ds4_tui *t, ds4_prof_profile_level lv) {
     if (!t) return;
-    t->granular = on ? 1 : 0;
-    ds4_profiler_set_stage_capture(on);
-    ds4_profiler_set_record_enabled(on);
+    if (lv < DS4_PROF_PROFILE_BASIC || lv > DS4_PROF_PROFILE_VERBOSE) return;
+    t->profile = (int)lv;
+    ds4_profiler_set_profile(lv);
+    ds4_tui_log(t, 1, "profile %s: %s", ds4_profiler_profile_name(lv),
+                lv == DS4_PROF_PROFILE_VERBOSE
+                    ? "per-stage boundaries measured (their device syncs inflate times)"
+                    : lv == DS4_PROF_PROFILE_BASIC
+                        ? "rates only: token list, wall clock, no per-record sweeps"
+                        : "full records: devices, counters, experts, no stage syncs");
 }
 
-int ds4_tui_granular(const ds4_tui *t) { return t && t->granular; }
+ds4_prof_profile_level ds4_tui_get_profile(const ds4_tui *t) {
+    return t ? (ds4_prof_profile_level)t->profile : DS4_PROF_PROFILE_ADVANCED;
+}
 
 void ds4_tui_set_breakpoints(ds4_tui *t, int on) {
     if (!t) return;

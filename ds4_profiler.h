@@ -124,6 +124,14 @@ typedef struct {
     uint64_t evictions;
     uint64_t idle_demotions;
     uint64_t deferred_first_sightings;
+    /* Residency-ladder outcome of those evictions: victims with 3+, 2 and 1
+     * idle tokens, plus admissions refused because no idle-1+ slot existed.
+     * A working ladder takes victims from the 3+ class almost exclusively;
+     * refusals only appear when a pass churned every slot. */
+    uint64_t evictions_idle3;
+    uint64_t evictions_idle2;
+    uint64_t evictions_idle1;
+    uint64_t ladder_refused;
     uint64_t hit_lookups;
     uint64_t hit_hits;
     int      tier_device[DS4_PROFILER_POOL_MAX_TIERS];
@@ -659,6 +667,7 @@ typedef struct {
     ds4_prof_stat prefill_tokens_per_s;
     uint64_t     tokens;
     uint64_t     prefill_tokens;   /* tokens covered by all counted chunks */
+    uint64_t     prefill_chunks;   /* chunk count itself (prefill_ms.n is a sample count) */
 } ds4_profiler_timing;
 
 typedef struct {
@@ -686,6 +695,24 @@ int  ds4_profiler_token_begin_ex(ds4_prof_rec_kind kind, int token,
 void ds4_profiler_token_end(uint64_t tokens);
 int  ds4_profiler_record_enabled(void);
 void ds4_profiler_set_record_enabled(int on);
+
+/* ---- profile levels -----------------------------------------------------
+ * How much the profiler instruments per token. The always-on part (wall
+ * clock, rates, the token list) exists at every level; the level only scales
+ * what the tokens themselves collect, so rates never die when the level drops.
+ *   basic    wall + rates only: no per-record device/counter sweeps
+ *   advanced + per-record devices, host counters, expert traces (the default)
+ *   verbose  + per-stage boundaries, each one a device sync: read the stage
+ *            table only when its own cost is acceptable.
+ */
+typedef enum {
+    DS4_PROF_PROFILE_BASIC = 0,
+    DS4_PROF_PROFILE_ADVANCED = 1,
+    DS4_PROF_PROFILE_VERBOSE = 2,
+} ds4_prof_profile_level;
+void ds4_profiler_set_profile(ds4_prof_profile_level lv);
+ds4_prof_profile_level ds4_profiler_get_profile(void);
+const char *ds4_profiler_profile_name(ds4_prof_profile_level lv);
 /* Annotate the open record with the token text (first 51 bytes, sanitised). */
 void ds4_profiler_record_text(const char *text, size_t len);
 
@@ -748,6 +775,66 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit);
 /* Human byte count: at most three decimals, largest unit that keeps the value
  * in GiB when it is at least 1 GiB, otherwise in MiB. */
 void   ds4_profiler_format_bytes(char *out, size_t cap, uint64_t bytes);
+
+/* ---- expert locality metrics (diagnostic: DS4_EXPERT_METRICS=1) ----------
+ * Answers one design question with routing facts instead of cache folklore:
+ * if a resident expert set of 15-20% of the routed pool existed -- either the
+ * globally hot experts (static) or the ones the previous few tokens touched
+ * (recency) -- how much of the per-token expert traffic would it absorb?
+ *
+ * Selections are recorded at the router readbacks (decode / prefill batch /
+ * verify), independently of the live cache, so the numbers cannot feed back
+ * into the placement they measure. Three resident-set simulators run beside
+ * the real engine: an adaptive static top-N by global frequency and a
+ * recency-window LRU at two caps, all beside the actual pool hit rate the
+ * stage tables already carry.
+ */
+enum {
+    DS4_LOK_DECODE  = 0,   /* one row per generated token            */
+    DS4_LOK_PREFILL = 1,   /* batch rows of a prompt chunk           */
+    DS4_LOK_VERIFY  = 2,   /* batch rows of a speculative verify     */
+    DS4_LOK_KINDS   = 3
+};
+
+int  ds4_profiler_locality_enabled(void);
+/* Tests may force the diagnostic without the env; the engine uses the env
+ * check only, which wins while this has not been called. */
+void ds4_profiler_set_locality_enabled(int on);
+
+/* One router readback: `n_rows` consecutive positions starting at `pos0`,
+ * `n_used` experts per row out of `n_expert` total, `ids` laid out row-major.
+ * Cheap enough to call from the hot read path when enabled. */
+void ds4_profiler_locality_note(int kind, uint32_t pos0, uint32_t n_rows,
+                                uint16_t layer, uint32_t n_expert,
+                                uint32_t n_used, const int32_t *ids);
+
+typedef struct ds4_prof_locality {
+    uint64_t selections;          /* expert slots observed                  */
+    uint64_t rows;                /* router rows observed                   */
+    double   lk[5];               /* reuse fraction within trailing k rows  */
+    double   union_k[5];          /* avg distinct experts a k-row window needs */
+    /* per-selection residency partition: how often an expert pick is
+     * explained by global frequency, by recent reuse, by both, or neither */
+    double   pct_freq_only, pct_recent_only, pct_both, pct_neither;
+    double   hits_static;         /* static top-N simulator hit rate        */
+    double   hits_lru[2];         /* recency LRU simulator hit rates        */
+    double   admissions_lru[2];   /* LRU admissions per 100 selections      */
+    uint16_t caps[2];             /* the two LRU caps studied               */
+    uint16_t n_expert, n_used;
+    uint32_t layers;
+} ds4_prof_locality;
+
+/* Aggregate for one kind; pass DS4_LOK_KINDS to sum all kinds. */
+void ds4_profiler_locality_stats(int kind, ds4_prof_locality *out);
+
+/* How far back this expert was last picked at this layer: 1 = also in the
+ * immediately previous row, up to the ring depth there is data for. Returns
+ * 0 when it was not used within the window (or locality is off). */
+int ds4_profiler_locality_recency(int kind, uint16_t layer, uint16_t expert);
+/* Reset between REPL turns so a turn measures itself. */
+void ds4_profiler_reset_locality(void);
+/* Selection rows as CSV (kind,pos,layer,expert6); diagnostic splice output. */
+size_t ds4_profiler_locality_dump_rows(char *buf, size_t buflen);
 
 #ifdef __cplusplus
 }

@@ -333,6 +333,9 @@ int ds4_gpu_reloc_dense_register(const ds4_tensor_range *ranges,
 /* Override the slab-alloc safety margin (MiB) for a device; 0 restores the
  * 2 GiB default. Intended for a non-primary expert-cache tier. */
 void ds4_gpu_device_cache_set_safety_mib(int device_id, int mib);
+/* Bytes the device-cache slab already committed on a device; budgets that
+ * install further ranges there subtract these (the slab grows by doubling). */
+uint64_t ds4_gpu_device_cache_bytes(int device_id);
 int ds4_gpu_register_support_map(const void *map, uint64_t size, uint64_t bias);
 int ds4_gpu_device_cache_support_tensors(int device_id,
                                          int entry_device_id,

@@ -49,6 +49,11 @@ endif
 
 endif
 NVCCFLAGS ?= -O3 -g -lineinfo --use_fast_math $(NVCC_ARCH_FLAGS) -Xcompiler $(NATIVE_CPU_FLAG) -Xcompiler -pthread
+# Header-only NVTX markers for nsys per-token decode spans (ds4.c); the
+# dynamic shim lives under the CUDA SDK include dir and compiles out when
+# the header is missing, so this is inert on machines without it.
+NVTX_INCLUDES := $(if $(wildcard $(CUDA_HOME)/include/nvtx3/nvToolsExt.h),-I$(CUDA_HOME)/include,)
+CFLAGS += $(NVTX_INCLUDES)
 # Vendored llama.cpp mmq prefill tier (cuda/mmq/, see cuda/mmq/VENDOR.md).
 MMQ_INCLUDES := -Icuda/mmq
 MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o cuda/mmq/quantize.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/ds4_repack.o
@@ -68,7 +73,7 @@ DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test test-rocm test-glm53-kda-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+.PHONY: all help clean test test-rocm test-glm53-kda-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm nsys-decode
 
 ifeq ($(UNAME_S),Darwin)
 .PHONY: metal-decode-schedule-bench metal-prefill-variant-bench check-mxfp4-half-lut
@@ -274,6 +279,16 @@ strix-halo:
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
 
 rocm: strix-halo
+
+# Profile decoding under Nsight Systems: one NVTX "decode pos=N" span per
+# generated token (see docs/PERFORMANCE.md). Pass the run through NSYS_ARGS, e.g.
+#   make nsys-decode NSYS_ARGS="-m ds4flash.gguf -c 96000 -t 8 --prefill-chunk 1024 \
+#       --gpu-devices 0,1 --ssd-streaming --expert-arena 52GB \
+#       --expert-arena-preload 52GB --nothink -n 64"
+nsys-decode:
+	@test -n "$(strip $(NSYS_ARGS))" || { \
+		echo "error: pass the run as NSYS_ARGS, see docs/PERFORMANCE.md"; exit 2; }
+	DS4_CUDA_NVTX=1 nsys profile -o ds4-decode -t cuda,nvtx --sample=none ./ds4 $(NSYS_ARGS)
 
 # Core regression suite for ROCm-only hosts: the CUDA-specific binaries
 # (tests/test_sampling, the CUDA session/mixed-batch oracles) are not part

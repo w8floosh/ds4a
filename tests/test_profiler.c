@@ -6,6 +6,7 @@
 #include "ds4_profiler.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -18,6 +19,9 @@ static void check(int cond, const char *what) {
 }
 
 int main(void) {
+    /* Locality caps are env-parsed once, at the first report/enable call, so
+     * this has to be set before anything below runs the profiler. */
+    setenv("DS4_EXPERT_METRICS_CAPS", "2,36", 1);
     ds4_profiler_host_stats hs;
     memset(&hs, 0, sizeof(hs));
     hs.has_ssd = 1;
@@ -191,6 +195,78 @@ int main(void) {
         check(!ds4_profiler_expert_pool()->valid &&
               !ds4_profiler_speculation()->valid,
               "snapshots cleared");
+    }
+
+    /* Expert-locality metrics: one selection stream, scored three ways
+     * (static top-N, recency LRU, raw window reuse). 13 rows, one layer,
+     * six distinct experts per row, six families. Hand-counted: 7 same-family
+     * row pairs and 6 boundary pairs between trailing rows. */
+    {
+        ds4_profiler_set_locality_enabled(1);
+        ds4_profiler_reset_locality();
+        static const int groups[] =
+            { 0, 0, 0, 10, 10, 20, 20, 30, 30, 40, 40, 50, 50 };
+        int32_t ids[6];
+        for (unsigned r = 0; r < sizeof(groups) / sizeof(groups[0]); r++) {
+            for (int i = 0; i < 6; i++) ids[i] = (groups[r] + 1) + i;
+            ds4_profiler_locality_note(DS4_LOK_DECODE, r, 1, 0, 256, 6, ids);
+        }
+        ds4_prof_locality L;
+        ds4_profiler_locality_stats(DS4_LOK_DECODE, &L);
+        check(L.selections == 78 && L.rows == 13, "locality counted the picks");
+        /* L(k), per-slot hits over the trailing k rows: same-family windows
+         * return all 6 slots, boundaries 0, and a slot reused in several
+         * trailing rows counts once. Windows: L(1) 12 = 42/72. L(2) 11 =
+         * 36/66. L(3) 10 = 30/60. */
+        check(L.lk[0] > 58.30 && L.lk[0] < 58.35, "L(1) matches the hand count");
+        check(L.lk[1] > 54.50 && L.lk[1] < 54.60, "L(2) matches the hand count");
+        check(L.lk[2] > 49.90 && L.lk[2] < 50.10, "L(3) matches the hand count");
+        /* union(k): distinct experts of trailing k + this row. k=1 windows
+         * (12 full): 7 same-family (6) + 5 boundary (12) = 102/12 = 8.5. k=2
+         * (11): 126/11 = 11.45. k=5 (8): 162/8 = 20.25. */
+        check(L.union_k[0] > 8.45 && L.union_k[0] < 8.55,
+              "k=1 window union matches the hand count");
+        check(L.union_k[1] > 11.40 && L.union_k[1] < 11.50,
+              "k=2 window union matches the hand count");
+        check(L.union_k[4] > 20.20 && L.union_k[4] < 20.30,
+              "k=5 window union matches the hand count");
+        check(L.n_expert == 256 && L.n_used == 6 && L.layers == 1,
+              "shape recorded");
+        /* recency LRU at cap 36 holds every expert after first sight:
+         * 78 picks - 6 first-sighting rows = 42 hits (53.85%), no churn. */
+        check(L.hits_lru[1] > 53.0 && L.hits_lru[1] < 54.0,
+              "LRU at cap 36 hits exactly its warm picks");
+        check(L.admissions_lru[1] == 0.0,
+              "cap 36 never evicts below 256 experts");
+        /* cap 2 evicts on every family switch: 0 hits, 76 admissions */
+        check(L.hits_lru[0] == 0.0 && L.admissions_lru[0] > 90.0,
+              "cap 2 churns and misses what cap 36 held");
+        /* partitions: freq-only = r0 (6), both = r1+r2 (12), the four
+         * mid-family repeats are recent-only (30), boundary rows neither (30) */
+        check(L.pct_freq_only > 7.68 && L.pct_freq_only < 7.71, "freq-only class");
+        check(L.pct_both > 15.37 && L.pct_both < 15.40, "both class");
+        check(L.pct_recent_only > 38.45 && L.pct_recent_only < 38.48,
+              "recent-only picks isolated");
+        check(L.pct_neither > 38.45 && L.pct_neither < 38.48,
+              "boundary rows hit nothing");
+        /* static top-2 by frequency so far holds exactly the first family's
+         * three rows: 18 picks (23.08%) */
+        check(L.hits_static > 22.5 && L.hits_static < 23.6,
+              "static top-N warms up, not free");
+        /* report and CSV splice render */
+        static char buf[8192];
+        const size_t n = ds4_profiler_report(buf, sizeof(buf), -1, 0);
+        check(strstr(buf, "expert locality") != NULL, "report has the section");
+        check(strstr(buf, "prefill: no rows observed") != NULL,
+              "unused kinds say so");
+        static char csv[64u * 1024u];
+        check(ds4_profiler_locality_dump_rows(csv, sizeof(csv)) > 100,
+              "selection CSV splice written");
+        /* reset empties the state */
+        ds4_profiler_reset_locality();
+        ds4_profiler_locality_stats(DS4_LOK_KINDS, &L);
+        check(L.selections == 0, "locality reset drops the samples");
+        ds4_profiler_set_locality_enabled(0);
     }
 
     if (fails) {

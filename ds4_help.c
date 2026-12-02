@@ -159,6 +159,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--gpu-vram N[,N,...]|auto", "CUDA VRAM budgets per device, in GiB, or auto-detect free VRAM. Every device keeps 128MB of its budget unallocated (DS4_CUDA_VRAM_HEADROOM_MIB): the dense install, KV, graph scratch and the expert pool size themselves from the reduced budget, so the last allocation of a session never meets an empty card.");
     opt(fp, c, "--gpu-devices N[,N,...]", "CUDA device indices used by multi-GPU placement.");
     if (tool != DS4_HELP_EVAL) {
+        opt(fp, c, "--p2p", "Opt in to validated NVIDIA peer paths (dense relocation, cross-tier expert pool, peer staging). Off by default; on boards whose pair link is slower than host-RAM ingress the paths only cost residency, so the single-tier fallbacks are used instead.");
         opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
         opt(fp, c, "--force-primary-gpu N", "Force the decode/primary device by physical CUDA id. Default: auto-scored.");
         opt(fp, c, "--force-cache-gpu N", "Force the expert-cache device by physical CUDA id. Default: auto-scored.");

@@ -330,7 +330,7 @@ static ds4_prof_event     g_events[DS4_PEV_RING];
 static int                g_events_head;
 static int                g_events_count;
 static uint64_t           g_event_next_seq;
-static uint64_t           g_expert_next_seq;
+/* g_expert_next_seq lives with the expert ring above (one definition). */
 static double             g_trace_t0;
 static ds4_prof_dev_state g_dev_state[DS4_PEV_DEV_MAX];
 static int                g_dev_state_n;
@@ -377,7 +377,6 @@ typedef struct {
     uint64_t k_wait_ns[DS4_PREC_KIND_MAX];
     uint64_t k_count[DS4_PREC_KIND_MAX];
     uint64_t k_bytes[DS4_PREC_KIND_MAX];
-    uint64_t last_ns;
     /* Per-record accumulation, zeroed at record begin. */
     uint64_t tok_total_ns, tok_encode_ns, tok_wait_ns, tok_count, tok_bytes;
     ds4_prof_stat total_ms;
@@ -389,6 +388,7 @@ static stage_slot g_stages[DS4_PROF_MAX_STAGES];
 static int        g_stage_n;
 static int        g_stage_capture;
 static int        g_record_enabled;
+static ds4_prof_profile_level g_profile = DS4_PROF_PROFILE_ADVANCED;
 
 /* ---- system sampling ----------------------------------------------------- */
 
@@ -466,6 +466,34 @@ static int pci_key_parse(const char *s, pci_key *k) {
 static int pci_key_equal(const pci_key *a, const pci_key *b) {
     return a->domain == b->domain && a->bus == b->bus &&
            a->dev == b->dev && a->fn == b->fn;
+}
+
+/* Newest host/device sample cache from the telemetry thread: token records
+ * read the device rows instead of paying the NVML sweep on the hot decode
+ * path, which is what keeps record capture from taxing the wall it measures.
+ * g_stats_started doubles as "the thread has published at least once". */
+static ds4_prof_dev_state g_dev_cache[DS4_PEV_DEV_MAX];
+static int                g_dev_cache_n;
+static int                g_sample_cache_set;
+
+/* Newest cached host/device samples (the telemetry thread publishes at its
+ * cadence). Returns 0 when the thread has not sampled yet, so token records
+ * fall back to one direct read instead of waiting.
+ *
+ * Only the NVML pass goes through this cache: /proc readbacks are ~0.1 ms and
+ * stay direct on the token path so busy% keeps full-token precision, while
+ * the NVML device query (the part that stalls decode) rides the thread. */
+static int sample_cache_copy_dev(ds4_prof_dev_state *dev, int *dev_n) {
+    int have = 0;
+    LOCK();
+    have = g_sample_cache_set;
+    if (have) {
+        const int n = g_dev_cache_n;
+        memcpy(dev, g_dev_cache, sizeof(ds4_prof_dev_state) * (size_t)(n > 0 ? n : 0));
+        *dev_n = n;
+    }
+    UNLOCK();
+    return have;
 }
 
 static void dev_state_sample(ds4_prof_dev_state *out, int *out_n) {
@@ -619,10 +647,26 @@ static void *stats_thread_main(void *ud) {
     for (;;) {
         ds4_profiler_stats s;
         ds4_gpu_profiler_stats(&s);
+        /* Device util/memory needs NVML, so it samples off the engine
+         * thread on the same cadence; this is the only live utilisation
+         * source when records are off (token ends skip the NVML pass). */
+        ds4_prof_dev_state dev[DS4_PEV_DEV_MAX];
+        int de_n = 0;
+        dev_state_sample(dev, &de_n);
         LOCK();
         g_cached_stats = s;
+        if (de_n > 0) {
+            memcpy(g_dev_cache, dev, sizeof(ds4_prof_dev_state) * (size_t)de_n);
+            g_dev_cache_n = de_n;
+            g_sample_cache_set = 1;
+        }
         UNLOCK();
-        struct timespec ts = {0, 250000000};
+        dev_state_publish(dev, de_n);
+        /* Cadence follows capture: an open token record wants its deltas
+         * refreshed within a token (~25 ms), wall-only levels need only the
+         * dashboard cadence. */
+        const int fast = g_record_enabled && g_profile >= DS4_PROF_PROFILE_ADVANCED;
+        const struct timespec ts = {0, fast ? 25000000L : 250000000L};
         nanosleep(&ts, NULL);
     }
     return NULL;
@@ -864,7 +908,10 @@ static void stage_note_ex(const char *part, const char *name,
                           const char *category, uint8_t device, uint32_t layer,
                           uint64_t total_ns, uint64_t encode_ns,
                           uint64_t wait_ns, uint64_t bytes) {
-    if (!g_stage_capture) return;
+    /* Rows exist for whichever consumer is listening: the verbose running
+     * board, or the record's explained split. Records arm the timers, so
+     * dropping the rows here would only discard work already paid for. */
+    if (!g_stage_capture && !g_record_enabled) return;
     const double total_ms = (double)total_ns / 1e6;
     const double enc_ms = (double)encode_ns / 1e6;
     const double wait_ms = (double)wait_ns / 1e6;
@@ -877,7 +924,6 @@ static void stage_note_ex(const char *part, const char *name,
     s->wait_ns += wait_ns;
     s->count++;
     s->bytes += bytes;
-    s->last_ns = total_ns;
     stat_add(&s->total_ms, total_ms);
     stat_add(&s->encode_ms, enc_ms);
     stat_add(&s->wait_ms, wait_ms);
@@ -1097,15 +1143,41 @@ static uint64_t counter_delta(uint64_t end, uint64_t start) {
 int ds4_profiler_record_enabled(void) { return g_record_enabled; }
 void ds4_profiler_set_record_enabled(int on) {
     g_record_enabled = on ? 1 : 0;
-    if (on) {
-        stats_thread_ensure();
-        if (!getenv("DS4_PROFILE_TRACE")) g_stage_capture = 1;
+    if (on) stats_thread_ensure();
+}
+
+/* The level decides both flags; callers may still set them independently
+ * (the engine gates stage capture off in pieces where it cannot measure),
+ * but nothing forces records and capture to move together any more. */
+void ds4_profiler_set_profile(ds4_prof_profile_level lv) {
+    if (lv < DS4_PROF_PROFILE_BASIC || lv > DS4_PROF_PROFILE_VERBOSE) lv =
+        DS4_PROF_PROFILE_ADVANCED;
+    g_profile = lv;
+    g_record_enabled = 1;
+    g_stage_capture = lv >= DS4_PROF_PROFILE_VERBOSE ? 1 : 0;
+    stats_thread_ensure();
+}
+ds4_prof_profile_level ds4_profiler_get_profile(void) { return g_profile; }
+
+const char *ds4_profiler_profile_name(ds4_prof_profile_level lv) {
+    switch (lv) {
+    case DS4_PROF_PROFILE_BASIC: return "basic";
+    case DS4_PROF_PROFILE_VERBOSE: return "verbose";
+    default: return "advanced";
     }
 }
 
 int ds4_profiler_token_begin_ex(ds4_prof_rec_kind kind, int token,
                                 int pos, uint32_t n_tokens) {
-    if (!g_record_enabled) return 0;
+    /* Wall/machine/rates bookkeeping is cheap counters and runs on every
+     * token whatever the capture level says; only the per-record extras
+     * (two /proc readbacks, an NVML pass, stage-board resets) pay the
+     * record flag. Losing rates because 'capture' toggles off was the
+     * profiler's biggest complaint. */
+    const int records = g_record_enabled;
+    /* Basic keeps the wall and the rates but pays no NVML sweep or /proc
+     * readback: those two are the per-token cost the level exists for. */
+    const int detail = records && g_profile >= DS4_PROF_PROFILE_ADVANCED;
     const uint64_t self_t0 = monotonic_ns();
     LOCK();
     if (g_cur.open) { UNLOCK(); return 0; }
@@ -1114,11 +1186,17 @@ int ds4_profiler_token_begin_ex(ds4_prof_rec_kind kind, int token,
     sys_sample sys;
     ds4_gpu_machine m;
     dev_sample devs;
-    sys_sample_now(&sys);
+    memset(&sys, 0, sizeof(sys));
     memset(&m, 0, sizeof(m));
-    ds4_gpu_machine_snapshot(&m);
     memset(&devs, 0, sizeof(devs));
-    dev_state_sample(devs.dev, &devs.dev_n);
+    ds4_gpu_machine_snapshot(&m);
+    if (detail) {
+        /* Host counters direct (cheap); the NVML device sweep rides the
+         * telemetry cache so record open never stalls the decode loop. */
+        sys_sample_now(&sys);
+        if (!sample_cache_copy_dev(devs.dev, &devs.dev_n))
+            dev_state_sample(devs.dev, &devs.dev_n);
+    }
 
     const uint64_t now = monotonic_ns();
     LOCK();
@@ -1136,7 +1214,8 @@ int ds4_profiler_token_begin_ex(ds4_prof_rec_kind kind, int token,
     g_cur.sys0 = sys;
     g_cur.m0 = m;
     g_cur.dev0 = devs;
-    for (int i = 0; i < g_stage_n; i++) stage_reset_accum(&g_stages[i]);
+    if (records || g_stage_capture)
+        for (int i = 0; i < g_stage_n; i++) stage_reset_accum(&g_stages[i]);
     /* The coarse host/device split is a decode statistic. Prefill chunks
      * have their own record and must not be folded into decode ms/token. */
     g_tok_open = kind == DS4_PREC_DECODE_TOKEN ? 1 : 0;
@@ -1183,11 +1262,20 @@ void ds4_profiler_token_end(uint64_t tokens) {
     ds4_gpu_machine m1;
     dev_sample devs1;
     const uint64_t end_ns = monotonic_ns();
-    sys_sample_now(&sys1);
+    /* Basic level: skip the /proc readbacks and the NVML pass; wall, machine
+     * deltas and the stage accumulators still close. The device-util panel
+     * in that level is fed by the 250 ms stats thread. */
+    memset(&sys1, 0, sizeof(sys1));
+    memset(&devs1, 0, sizeof(devs1));
     memset(&m1, 0, sizeof(m1));
     ds4_gpu_machine_snapshot(&m1);
-    memset(&devs1, 0, sizeof(devs1));
-    dev_state_sample(devs1.dev, &devs1.dev_n);
+    const int end_records = g_record_enabled;
+    const int end_detail = end_records && g_profile >= DS4_PROF_PROFILE_ADVANCED;
+    if (end_detail) {
+        sys_sample_now(&sys1);
+        if (!sample_cache_copy_dev(devs1.dev, &devs1.dev_n))
+            dev_state_sample(devs1.dev, &devs1.dev_n);
+    }
 
     ds4_prof_record rec;
     memset(&rec, 0, sizeof(rec));
@@ -1248,7 +1336,7 @@ void ds4_profiler_token_end(uint64_t tokens) {
 
     UNLOCK();
 
-    dev_state_publish(devs1.dev, devs1.dev_n);
+    if (end_records) dev_state_publish(devs1.dev, devs1.dev_n);
     trace_write_record(&rec);
     timing_note_token(tokens, self_ns);
 }
@@ -1360,7 +1448,7 @@ void ds4_profiler_note_step_dev(ds4_prof_step step, uint8_t device, uint64_t ns,
     g_steps[step].count += count;
     g_steps[step].bytes += bytes;
     UNLOCK();
-    if (g_stage_capture) {
+    if (g_stage_capture || g_record_enabled) {
         const char *cat = ds4_profiler_step_category(step);
         const uint64_t enc = !strcmp(cat, "wait") || !strcmp(cat, "transfer") ? 0 : ns;
         const uint64_t wait = enc == 0 ? ns : 0;
@@ -1504,10 +1592,9 @@ void ds4_profiler_note_prefill(double ms, uint64_t tokens, uint32_t chunks) {
     if (tokens == 0) return;
     LOCK();
     stat_add(&g_timing.prefill_ms, ms);
-    /* prefill_ms.n doubles as the chunk counter: per-chunk averages divide the
-     * wall clock by it, so a whole-prompt measurement must cover every chunk it
-     * timed rather than count as one. */
-    if (chunks > 1u) g_timing.prefill_ms.n += chunks - 1u;
+    /* A clean chunk count: wall averages of prefill_ms stay per-chunk, table
+     * denominators read prefill_chunks instead of hijacking prefill_ms.n. */
+    g_timing.prefill_chunks += chunks ? chunks : 1u;
     stat_add(&g_timing.prefill_tokens_per_s,
              ms > 0.0 ? (double)tokens * 1000.0 / ms : 0.0);
     g_timing.prefill_tokens += tokens;
@@ -2024,11 +2111,15 @@ size_t ds4_profiler_records_dump(char *buf, size_t buflen, int kind, int limit) 
  */
 static void report_stage_table(jbuf *o, const ds4_prof_view *v, int kind,
                                double units, const char *unit_name) {
-    double total = 0.0;
-    for (int i = 0; i < v->n_stages; i++) total += v->stages[i].kind[kind].total_ms;
+    /* The header shows the per-unit total; shares still compare against the
+     * all-token aggregate, so they sum to 100% over the unit set. */
+    double sum = 0.0;
+    for (int i = 0; i < v->n_stages; i++) sum += v->stages[i].kind[kind].total_ms;
+    const double total = units > 0.0 ? sum / units : sum;
     jfmt(o, "\nstages on %s (ms/%s, share of the %s total of %.2f ms):\n",
          ds4_profiler_record_kind_name(kind), unit_name, unit_name, total);
     jraw(o, "   ms/unit   launch     wait   shares  calls/unit        bytes  category     key\n");
+    const double u = units > 0.0 ? units : 1.0;
     /* Selection sort by kind total, descending: the list is bounded (160) and
      * rebuilding it in place would need a second copy of every stage row. */
     char done[DS4_PROF_MAX_STAGES];
@@ -2047,11 +2138,14 @@ static void report_stage_table(jbuf *o, const ds4_prof_view *v, int kind,
         const ds4_prof_stage_view *s = &v->stages[best];
         const ds4_prof_stage_kind *k = &s->kind[kind];
         char b1[32];
-        ds4_profiler_format_bytes(b1, sizeof(b1), k->bytes);
-        const double u = units > 0.0 ? units : 1.0;
+        /* Per-unit bytes, like the ms and calls columns: the stage sums span
+         * every recorded unit, so the raw total would read like a per-token
+         * payload tens of GiB wide. */
+        ds4_profiler_format_bytes(b1, sizeof(b1),
+            u >= 1.0 ? (uint64_t)((double)k->bytes / u) : k->bytes);
         jfmt(o, "  %8.3f  %7.3f  %7.3f  %5.1f%%  %10.2f  %11s  %-11s  %s\n",
              k->total_ms / u, k->encode_ms / u, k->wait_ms / u,
-             total > 0.0 ? 100.0 * k->total_ms / total : 0.0,
+             sum > 0.0 ? 100.0 * k->total_ms / sum : 0.0,
              (double)k->calls / u, b1, s->category, s->key);
     }
 }
@@ -2076,7 +2170,8 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
          ds4_prof_avg(&t->prefill_tokens_per_s),
          ptok > 0.0 ? t->prefill_ms.sum / ptok : 0.0,
          (unsigned long long)t->prefill_tokens,
-         (unsigned long long)t->prefill_ms.n);
+         (unsigned long long)(t->prefill_chunks ? t->prefill_chunks
+                                                : t->prefill_ms.n));
     /* The token total is split into CPU-driven and device-blocked parts; the
      * remainder is the gap the measured steps do not cover. */
     const double pt = dtok > 0.0 ? t->per_token_ms.sum / dtok : 0.0;
@@ -2101,10 +2196,9 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
     if (t->profiler_sync_ms.n) {
         const double ps = dtok > 0.0 ? t->profiler_sync_ms.sum / dtok : 0.0;
         jfmt(&o, "  stage capture: %.2f ms/token in device syncs (%.1f%% of the "
-                 "token); capture %s, so turn it off (TUI: p) to measure the "
-                 "uninstrumented speed\n",
+                 "token); profile %s, so lower it (TUI: p) for raw speed\n",
              ps, pt > 0.0 ? 100.0 * ps / pt : 0.0,
-             ds4_profiler_stage_capture_enabled() ? "on" : "off");
+             ds4_profiler_profile_name(ds4_profiler_get_profile()));
     }
     for (int d = 0; d < v.dev_n; d++) {
         const ds4_prof_dev_state *s = &v.dev[d];
@@ -2180,9 +2274,15 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
                      "tier(s), %s VRAM, admit x%u, idle %u tokens\n",
                  ps->slots_cap, ps->slots_used, ps->slots_free, ps->n_tiers,
                  tot, ps->admit_streak, ps->idle_tokens);
-            jfmt(&o, "  pool cascade: hit rate %.1f%% (%llu/%llu), %llu "
-                     "admissions, %llu evictions, %llu idle demotions, %llu "
-                     "deferred first sightings\n",
+            /* Hit rate over distinct-expert requests only: a pass asks the
+             * pool once per (layer, expert) it still needs, so this count is
+             * far below the pick count and one hit can cover many picks.
+             * Bank-owned picks are served before the pool is consulted. */
+            jfmt(&o, "  pool cascade: hit rate %.1f%% of %llu distinct-expert"
+                     " requests (deduplicated per pass — not a per-pick rate;"
+                     " a hit can cover many picks), %llu admissions, %llu "
+                     "evictions, %llu idle demotions, %llu deferred first "
+                     "sightings\n",
                  hit,
                  (unsigned long long)ps->hit_hits,
                  (unsigned long long)ps->hit_lookups,
@@ -2190,6 +2290,12 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
                  (unsigned long long)ps->evictions,
                  (unsigned long long)ps->idle_demotions,
                  (unsigned long long)ps->deferred_first_sightings);
+            jfmt(&o, "  pool ladder: victims 3-idle %llu, 2-idle %llu, 1-idle "
+                     "%llu, %llu refused admissions\n",
+                 (unsigned long long)ps->evictions_idle3,
+                 (unsigned long long)ps->evictions_idle2,
+                 (unsigned long long)ps->evictions_idle1,
+                 (unsigned long long)ps->ladder_refused);
             for (int t = 0; t < ps->n_tiers; t++) {
                 ds4_profiler_format_bytes(byt, sizeof(byt), ps->tier_bytes[t]);
                 jfmt(&o, "    tier %d dev %d: %u slots, %s\n",
@@ -2232,8 +2338,54 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
     }
 
     report_stage_table(&o, &v, DS4_PREC_DECODE_TOKEN, dtok, "token");
-    report_stage_table(&o, &v, DS4_PREC_PREFILL_CHUNK, (double)t->prefill_ms.n,
+    report_stage_table(&o, &v, DS4_PREC_PREFILL_CHUNK,
+                       (double)(t->prefill_chunks ? t->prefill_chunks
+                                                  : t->prefill_ms.n),
                        "chunk");
+
+    /* Expert-locality section: what a 15-20% resident expert set could absorb,
+     * measured on the router stream, with the static/recency split that says
+     * whether the resident set should track frequency or a token window. */
+    if (ds4_profiler_locality_enabled()) {
+        jraw(&o, "\nexpert locality (DS4_EXPERT_METRICS):\n");
+        static const char *lok_name[DS4_LOK_KINDS] =
+            { "decode", "prefill", "verify" };
+        for (int k = 0; k < DS4_LOK_KINDS; k++) {
+            ds4_prof_locality L;
+            ds4_profiler_locality_stats(k, &L);
+            if (L.selections == 0) {
+                jfmt(&o, "  %s: no rows observed (path unused this run)\n",
+                     lok_name[k]);
+                continue;
+            }
+            jfmt(&o, "  %s: %llu rows, %llu picks, %d layers, %u/%u experts\n",
+                 lok_name[k],
+                 (unsigned long long)L.rows,
+                 (unsigned long long)L.selections,
+                 (int)L.layers,
+                 (unsigned)L.n_used, (unsigned)L.n_expert);
+            jraw(&o, "    reuse within trailing k rows (L(k)): share of a row's picks "
+                     "that appeared in the previous k rows of the same layer");
+            for (int i = 0; i < 5; i++) jfmt(&o, " k%d %.1f%%", i + 1, L.lk[i]);
+            jraw(&o, "\n    distinct experts per k-row window (union):");
+            for (int i = 0; i < 5; i++) jfmt(&o, " k%d %.1f", i + 1, L.union_k[i]);
+            jraw(&o, "\n");
+            jfmt(&o, "    pick partition (per pick): static top-N only %.1f%%, "
+                     "recent window only %.1f%%, both %.1f%%, neither %.1f%%; "
+                     "static hit rate = first + both\n",
+                 L.pct_freq_only, L.pct_recent_only, L.pct_both, L.pct_neither);
+            jfmt(&o, "    resident-set simulators at caps %u/%u (%.0f%%/%.0f%% "
+                     "of pool): static-top %.1f%%, lru %.1f%%/%.1f%% "
+                     "(admissions %.1f/%.1f per 100 picks)\n",
+                 L.caps[0], L.caps[1],
+                 100.0 * L.caps[0] / (L.n_expert ? L.n_expert : 1),
+                 100.0 * L.caps[1] / (L.n_expert ? L.n_expert : 1),
+                 L.hits_static, L.hits_lru[0], L.hits_lru[1],
+                 L.admissions_lru[0], L.admissions_lru[1]);
+        }
+        jraw(&o, "    reading: static-only + both = what a static hotlist holds; "
+                 "recent-only is what only a per-window resident set adds\n");
+    }
 
     jraw(&o, "\nrecords:\n");
     {
@@ -2267,4 +2419,334 @@ size_t ds4_profiler_report(char *buf, size_t buflen, int kind, int limit) {
     }
     free(sub);
     return jdone(&o);
+}
+
+/* =========================================================================
+ * Expert locality metrics (DS4_EXPERT_METRICS=1)
+ * =========================================================================
+ * A pure function of the router readbacks plus small per-layer histories; it
+ * never touches the live cache, so the simulators cannot influence what they
+ * measure. On one selection stream it scores resident-set policies:
+ *
+ *   static  - adaptive top-N by select frequency so far (per layer): a pick
+ *             hits when fewer than N experts were chosen more often before it
+ *   lru[2]  - recency LRU of cap N (per layer): hit when the expert's clock
+ *             entry is non-zero; admission replaces the oldest clock
+ *
+ * Plus raw reuse facts: L(k), the share of a row's picks also picked in the
+ * trailing k rows of the same layer, and union(k), the distinct experts the
+ * trailing k rows plus this row need resident at that layer (what a set
+ * serving a k-row sentence span must cover). Each pick is finally tagged
+ * freq-only / recent-only / both / neither: the direct read on whether
+ * recency residency adds anything beyond a static hotlist.
+ *
+ * O(loop) is N_expert per admission (eviction scan) and 2x6 window scans per
+ * row; a decode row costs a few microseconds, a 1024-row prefill chunk tens
+ * of milliseconds of host time -- diagnostic switch, off by default.
+ */
+
+#define DS4_LOC_MAX_LAYER   96
+#define DS4_LOC_MAX_EXPERT  384
+#define DS4_LOC_MAX_USED    8
+#define DS4_LOC_ROWS        128   /* trailing-row ring per layer per kind */
+#define DS4_LOC_KMAX        5
+
+typedef struct {
+    uint32_t pos;
+    uint8_t  n;
+    uint8_t  ids[DS4_LOC_MAX_USED];
+} ds4_loc_row;
+
+typedef struct {
+    uint32_t freq[DS4_LOC_MAX_EXPERT];
+    uint16_t rank[DS4_LOC_MAX_EXPERT];   /* ids sorted by freq desc (tie: history) */
+    uint16_t rpos[DS4_LOC_MAX_EXPERT];   /* rpos[e]: e's position in rank[] */
+    uint32_t stamp[2][DS4_LOC_MAX_EXPERT];  /* LRU clocks, per cap */
+    uint32_t resident[2];                /* non-zero stamps, maintained */
+    ds4_loc_row rows[DS4_LOC_ROWS];
+    uint32_t rows_head, rows_count, seq;
+} ds4_loc_layer;
+
+typedef struct {
+    ds4_loc_layer layer[DS4_LOC_MAX_LAYER];
+    uint64_t selections, rows;
+    uint64_t batch_seen;                 /* all batch rows offered, sampled or not */    uint64_t lk_num[DS4_LOC_KMAX], lk_den[DS4_LOC_KMAX];
+    uint64_t un_k[DS4_LOC_KMAX], win_rows[DS4_LOC_KMAX];
+    uint64_t freq_only, recent_only, both, neither;
+    uint64_t hits_static;
+    uint64_t lru_hits[2], lru_adm[2];
+    uint32_t caps[2];
+    uint16_t n_expert, n_used;
+    uint16_t layers;
+} ds4_loc_kind;
+
+static ds4_loc_kind g_loc[DS4_LOK_KINDS];
+static int g_loc_on = -1;       /* -1 = unset: read env once */
+static int g_loc_caps_parsed;   /* env caps parsed on first use */
+static uint16_t g_loc_caps[2] = { 36, 51 };
+
+int ds4_profiler_locality_enabled(void) {
+    /* Caps: the CUDA tier-1 hotlist size (36 = 14% of 256) and the
+     * 20%-of-pool figure the residency idea targets (51 of 256). Parsed once,
+     * before any force path so tests get the same default knob. */
+    if (!g_loc_caps_parsed) {
+        g_loc_caps_parsed = 1;
+        const char *c = getenv("DS4_EXPERT_METRICS_CAPS");
+        if (c && c[0]) {
+            int a = 0, b = 0;
+            if (sscanf(c, "%d,%d", &a, &b) == 2 && a > 0 && b > 0) {
+                g_loc_caps[0] = (uint16_t)a;
+                g_loc_caps[1] = (uint16_t)b;
+            }
+        }
+    }
+    if (g_loc_on < 0) {
+        const char *v = getenv("DS4_EXPERT_METRICS");
+        g_loc_on = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return g_loc_on;
+}
+
+void ds4_profiler_set_locality_enabled(int on) {
+    g_loc_on = on ? 1 : 0;
+}
+
+void ds4_profiler_reset_locality(void) {
+    LOCK();
+    for (int k = 0; k < DS4_LOK_KINDS; k++) memset(&g_loc[k], 0, sizeof(g_loc[k]));
+    UNLOCK();
+}
+
+/* The trailing k rows of this layer, newest first. Returns how many exist. */
+static uint32_t loc_back(ds4_loc_layer *L, uint32_t k, ds4_loc_row *out) {
+    if (k >= L->rows_count || k >= DS4_LOC_KMAX) return 0;
+    *out = L->rows[(L->rows_head + DS4_LOC_ROWS - 1 - k) % DS4_LOC_ROWS];
+    return 1;
+}
+
+static void loc_note_row(ds4_loc_kind *K, uint32_t pos, uint16_t layer,
+                         uint32_t n_expert, uint32_t n_used,
+                         const int32_t *ids) {
+    if (layer >= DS4_LOC_MAX_LAYER) return;
+    if (n_expert > DS4_LOC_MAX_EXPERT || n_used == 0 || n_used > DS4_LOC_MAX_USED) return;
+    ds4_loc_layer *L = &K->layer[layer];
+    if (K->caps[0] == 0) { K->caps[0] = g_loc_caps[0]; K->caps[1] = g_loc_caps[1]; }
+    if (K->layers <= layer) K->layers = (uint16_t)(layer + 1);
+    K->n_expert = (uint16_t)n_expert;
+    K->n_used = (uint16_t)n_used;
+
+    /* -- reuse + union over the trailing window (k = 1..5) ---------------- --
+     * Slots are the unit of both: L(k) counts each pick of this row that
+     * any trailing row also picked; union(k) counts the distinct experts the
+     * window (trailing + this row) needs resident at this layer. */
+    for (uint32_t k = 1; k <= DS4_LOC_KMAX; k++) {
+        ds4_loc_row w[DS4_LOC_KMAX];
+        uint32_t have = 0;
+        for (uint32_t r = 0; r < k; r++) have += loc_back(L, r, &w[r]);
+        if (have < k) continue;                      /* window not full yet */
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < n_used; i++) {
+            int hit = 0;
+            for (uint32_t r = 0; r < k && !hit; r++)
+                for (uint32_t j = 0; j < w[r].n && !hit; j++)
+                    hit = (w[r].ids[j] == ids[i]);
+            cnt += (uint32_t)hit;   /* a slot reused counts once, not per row */
+        }
+        uint8_t u[DS4_LOC_MAX_EXPERT / 8 + 1];
+        memset(u, 0, sizeof(u));
+        for (uint32_t i = 0; i < n_used; i++) u[ids[i] >> 3] |= (uint8_t)(1u << (ids[i] & 7));
+        for (uint32_t r = 0; r < k; r++)
+            for (uint32_t j = 0; j < w[r].n; j++) u[w[r].ids[j] >> 3] |= (uint8_t)(1u << (w[r].ids[j] & 7));
+        uint32_t sz = 0;   /* union: distinct experts across window + this row */
+        for (uint32_t b = 0; b < (n_expert + 7) / 8; b++)
+            for (uint32_t bit = 0; bit < 8 && (b << 3) + bit < n_expert; bit++)
+                sz += (u[b] >> bit) & 1u;
+        K->lk_num[k - 1] += cnt;
+        K->lk_den[k - 1] += n_used;
+        K->un_k[k - 1] += sz;
+        K->win_rows[k - 1]++;
+    }
+
+    /* -- per-pick tags + simulators --------------------------------------- *
+     * Hot per-pick cost is what makes or breaks a diagnostic on the readback
+     * path, so the simulators are incremental:
+     *  - static top-N: rank[] keeps experts in freq order (stable ties);
+     *    the hit test is one array read at the cap boundary, and moving the
+     *    incremented expert is a short swap chain (rpos is maintained), not
+     *    a 256-expert scan.
+     *  - LRU: a resident counter per cap replaces the residency scan;
+     *    the eviction scan runs only on a real miss. */
+    const uint32_t now = ++L->seq;
+    if (now == 1) {   /* first row of this layer: rank starts identity */
+        for (uint32_t x = 0; x < n_expert; x++) {
+            L->rank[x] = (uint16_t)x;
+            L->rpos[x] = (uint16_t)x;
+        }
+    }
+    for (uint32_t i = 0; i < n_used; i++) {
+        const uint32_t e = (uint32_t)ids[i];
+        if (e >= n_expert) continue;
+        int recent = 0;
+        for (uint32_t r = 0; r < L->rows_count && r < DS4_LOC_KMAX && !recent; r++) {
+            ds4_loc_row w;
+            if (!loc_back(L, r, &w)) break;
+            for (uint32_t j = 0; j < w.n && !recent; j++) recent = (w.ids[j] == e);
+        }
+        /* static: hit iff fewer than cap experts have a strictly higher freq
+         * before this pick. With rank[] descending, that is one read: the
+         * element at the cap-1 boundary must be <= f. Exact old semantics
+         * (ties generous to the picked expert), O(1). */
+        const int static_hit = (L->freq[L->rank[K->caps[0] - 1]] <= L->freq[e]);
+        if (static_hit) K->hits_static++;
+        for (int c = 0; c < 2; c++) {
+            if (L->stamp[c][e] != 0) K->lru_hits[c]++;
+            else if (L->resident[c] < K->caps[c]) {
+                L->stamp[c][e] = now;          /* cold fill: not churn */
+                L->resident[c]++;
+            } else {
+                uint32_t oldest = UINT32_MAX, ox = 0;
+                for (uint32_t x = 0; x < n_expert; x++) {
+                    const uint32_t st = L->stamp[c][x];
+                    if (st != 0 && st < oldest) { oldest = st; ox = x; }
+                }
+                L->stamp[c][ox] = 0;
+                L->stamp[c][e] = now;
+                K->lru_adm[c]++;               /* recency eviction churn */
+            }
+        }
+        if (recent && static_hit) K->both++;
+        else if (recent) K->recent_only++;
+        else if (static_hit) K->freq_only++;
+        else K->neither++;
+        K->selections++;
+    }
+    for (uint32_t i = 0; i < n_used; i++) {          /* freq AFTER the tags */
+        const uint32_t e = (uint32_t)ids[i];
+        if (e >= n_expert) continue;
+        L->freq[e]++;
+        uint16_t p = L->rpos[e];               /* bubble e up past weaker ranks */
+        while (p > 0 && L->freq[L->rank[p - 1]] < L->freq[e]) {
+            L->rank[p] = L->rank[p - 1];
+            L->rpos[L->rank[p]] = p;
+            p--;
+        }
+        L->rank[p] = (uint16_t)e;
+        L->rpos[e] = p;
+    }
+
+    /* -- commit the row last, so the trailing window excludes itself ------- */
+    ds4_loc_row *row = &L->rows[L->rows_head];
+    row->pos = pos;
+    row->n = (uint8_t)n_used;
+    for (uint32_t i = 0; i < n_used; i++) row->ids[i] = (uint8_t)ids[i];
+    L->rows_head = (L->rows_head + 1) % DS4_LOC_ROWS;
+    if (L->rows_count < DS4_LOC_ROWS) L->rows_count++;
+    K->rows++;
+}
+
+int ds4_profiler_locality_recency(int kind, uint16_t layer, uint16_t expert) {
+    if (!ds4_profiler_locality_enabled() || kind < 0 || kind >= DS4_LOK_KINDS)
+        return 0;
+    if (layer >= DS4_LOC_MAX_LAYER || (uint32_t)expert >= DS4_LOC_MAX_EXPERT)
+        return 0;
+    LOCK();
+    const ds4_loc_kind *K = &g_loc[kind];
+    const ds4_loc_layer *L = &K->layer[layer];
+    /* The queried row is already committed (this pick built row 0), so the
+     * previous use is somewhere at back-index >= 1. */
+    int age = 0;
+    for (uint32_t d = 1; d < DS4_LOC_ROWS && d < L->rows_count; d++) {
+        const ds4_loc_row *r =
+            &L->rows[(L->rows_head + DS4_LOC_ROWS - 1 - d) % DS4_LOC_ROWS];
+        for (uint8_t i = 0; i < r->n; i++) {
+            if (r->ids[i] == (uint8_t)expert) { age = (int)d; break; }
+        }
+        if (age) break;
+    }
+    UNLOCK();
+    return age;
+}
+
+void ds4_profiler_locality_note(int kind, uint32_t pos0, uint32_t n_rows,
+                                uint16_t layer, uint32_t n_expert,
+                                uint32_t n_used, const int32_t *ids) {
+    if (!ds4_profiler_locality_enabled() || kind < 0 || kind >= DS4_LOK_KINDS) return;
+    if (!ids || n_rows == 0) return;
+    /* A 1024-row prefill chunk at full precision costs tens of ms per chunk
+     * on the encode path, so batch kinds beyond the sample floor take every
+     * STRIDE-th row. The trailing ring then spans ~k*STRIDE rows, which
+     * understates recency (conservative for this test). Decode keeps every
+     * row: its full stream is the residency design's target. */
+    const uint32_t stride = (kind == DS4_LOK_PREFILL && n_rows > 64) ? 8u : 1u;
+    LOCK();
+    ds4_loc_kind *K = &g_loc[kind];
+    for (uint32_t r = 0; r < n_rows; r++) {
+        if (stride > 1 && (K->batch_seen + r) % stride != 0) continue;
+        loc_note_row(K, pos0 + r, layer, n_expert, n_used, ids + (size_t)r * n_used);
+    }
+    K->batch_seen += n_rows;
+    UNLOCK();
+}
+
+void ds4_profiler_locality_stats(int kind, ds4_prof_locality *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    LOCK();
+    const int lo = (kind == DS4_LOK_KINDS) ? 0 : kind;
+    const int hi = (kind == DS4_LOK_KINDS) ? DS4_LOK_KINDS - 1 : kind;
+    for (int k = lo; k <= hi; k++) {
+        ds4_loc_kind *K = &g_loc[k];
+        out->caps[0] = g_loc_caps[0];
+        out->caps[1] = g_loc_caps[1];
+        out->n_expert = K->n_expert;
+        out->n_used = K->n_used;
+        out->layers = K->layers;
+        out->selections += K->selections;
+        out->rows += K->rows;
+        if (K->rows == 0) continue;
+        for (int i = 0; i < DS4_LOC_KMAX; i++) {
+            out->lk[i] = K->lk_den[i] ? 100.0 * (double)K->lk_num[i] / (double)K->lk_den[i] : 0.0;
+            out->union_k[i] = K->win_rows[i] ? (double)K->un_k[i] / (double)K->win_rows[i] : 0.0;
+        }
+        const double sel = (double)K->selections;
+        if (sel > 0) {
+            out->pct_freq_only   = 100.0 * (double)K->freq_only / sel;
+            out->pct_recent_only = 100.0 * (double)K->recent_only / sel;
+            out->pct_both        = 100.0 * (double)K->both / sel;
+            out->pct_neither     = 100.0 * (double)K->neither / sel;
+            out->hits_static     = 100.0 * (double)K->hits_static / sel;
+            for (int c = 0; c < 2; c++) {
+                out->hits_lru[c]      = 100.0 * (double)K->lru_hits[c] / sel;
+                out->admissions_lru[c] = 100.0 * (double)K->lru_adm[c] / sel;
+            }
+        }
+    }
+    UNLOCK();
+}
+
+size_t ds4_profiler_locality_dump_rows(char *buf, size_t buflen) {
+    if (!buf || buflen == 0) return 0;
+    buf[0] = 0;
+    if (!ds4_profiler_locality_enabled()) return 0;
+    /* Bounded tail splice: the ring holds the latest 128 rows per layer. */
+    static const char *kname[DS4_LOK_KINDS] = { "decode", "prefill", "verify" };
+    size_t n = (size_t)snprintf(buf, buflen, "kind,pos,layer,e0,e1,e2,e3,e4,e5\n");
+    LOCK();
+    for (int k = 0; k < DS4_LOK_KINDS; k++) {
+        ds4_loc_kind *K = &g_loc[k];
+        for (uint16_t l = 0; l < K->layers; l++) {
+            const ds4_loc_layer *L = &K->layer[l];
+            for (uint32_t i = 0; i < L->rows_count; i++) {
+                const ds4_loc_row *r = &L->rows[(L->rows_head + DS4_LOC_ROWS - 1 - i) % DS4_LOC_ROWS];
+                if (n + 96u >= buflen) goto done;
+                n += (size_t)snprintf(buf + n, buflen - n, "%s,%u,%u", kname[k], r->pos, (unsigned)l);
+                for (uint32_t j = 0; j < r->n; j++)
+                    n += (size_t)snprintf(buf + n, buflen - n, ",%d", r->ids[j]);
+                n += (size_t)snprintf(buf + n, buflen - n, "\n");
+            }
+        }
+    }
+done:
+    UNLOCK();
+    return n;
 }

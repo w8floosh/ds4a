@@ -81,6 +81,13 @@ typedef struct ds4_gpu_config {
     size_t vram_bytes[DS4_MAX_GPUS];
     int    n_gpus;
     size_t safety_margin_bytes;            /* per-device reserve */
+    /* Opt-in for peer access: validated cross-device paths (dense relocation,
+     * cross-tier expert pool, peer staging) engage only when set. The link
+     * those paths ride is measured, not assumed — on boards whose pair link
+     * is slower than host-RAM ingress they only add residency without speed,
+     * so the default keeps them off and the layouts fall back to the
+     * single-tier equivalents. */
+    int    enable_p2p;
 } ds4_gpu_config;
 
 typedef struct {

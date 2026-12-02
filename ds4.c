@@ -63,6 +63,63 @@ static ds4_tp *g_tp_block_ctx;
 #include "ds4_gpu_mgpu.h"
 #include "ds4_profiler.h"
 
+/* Nsight Systems markers. With DS4_CUDA_NVTX=1 (the same switch the MMQ
+ * prefill ranges in cuda/mmq use) each decode step pushes one host NVTX
+ * range, so an nsys capture attributes every kernel of a generated token to
+ * a single "decode pos=N" span on the timeline. The header-only dynamic shim
+ * lives under the CUDA SDK include path and no-ops when no profiler captures
+ * the process, so the flag itself is the only runtime cost; on Metal, ROCM
+ * and CPU builds the include check compiles the whole block out. */
+#if defined(__has_include)
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define DS4_HAS_NVTX 1
+#endif
+#endif
+#ifndef DS4_HAS_NVTX
+#define DS4_HAS_NVTX 0
+#endif
+
+static bool ds4_nvtx_decode_requested(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *nvtx = getenv("DS4_CUDA_NVTX");
+        enabled = (nvtx != NULL && strcmp(nvtx, "1") == 0);
+    }
+    return enabled != 0;
+}
+
+/* One host range per generated token: graph encode, execute, and the logits
+ * readback all sit inside it, and the payload is the token id. */
+static void ds4_nvtx_decode_push(int token, uint32_t pos) {
+#if DS4_HAS_NVTX
+    if (!ds4_nvtx_decode_requested()) return;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "decode pos=%u", (unsigned)pos);
+    nvtxEventAttributes_t attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.version = NVTX_VERSION;
+    attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+    attr.messageType = NVTX_MESSAGE_TYPE_ASCII;
+    attr.message.ascii = msg;
+    attr.payloadType = NVTX_PAYLOAD_TYPE_UNSIGNED_INT64;
+    attr.payload.ullValue = (uint64_t)token;
+    attr.colorType = NVTX_COLOR_ARGB;
+    attr.color = 0x88ffcc00u; /* decode tokens: gold on the timeline */
+    (void)nvtxRangePushEx(&attr);
+#else
+    (void)token;
+    (void)pos;
+#endif
+}
+
+static void ds4_nvtx_decode_pop(void) {
+#if DS4_HAS_NVTX
+    if (!ds4_nvtx_decode_requested()) return;
+    (void)nvtxRangePop();
+#endif
+}
+
 #define DS4_CUDA_TP_PEER_TMP_BYTES \
     ((uint64_t)DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float) + 128u)
 
@@ -143,6 +200,10 @@ static uint32_t metal_graph_cuda_tp_output_tiers_for_head(
  * references the per-tier free query; report no device. */
 uint64_t ds4_gpu_tier_free_vram(int logical_tier) {
     (void)logical_tier; return 0;
+}
+/* Free-VRAM readback for the startup memory plan; CPU has no devices. */
+static inline uint64_t ds4_gpu_free_bytes(int device_id) {
+    (void)device_id; return 0;
 }
 #endif
 
@@ -16921,6 +16982,11 @@ typedef struct {
     bool dspark_capture_enabled;
     bool dspark_hotlist_seeded;
     bool verify_small_batch_tp;
+    /* Expert-locality metrics (DS4_EXPERT_METRICS=1): the batch router
+     * readback serves both prompt prefill and speculative verify rows; this
+     * kind flag plus the batch pos0 let the readback classify itself. */
+    bool verify_suffix_active;
+    uint32_t batch_pos0;
     uint32_t pipeline_capture_chunk_start;
     uint32_t pipeline_capture_chunk_len;
     bool ssd_streaming; /* glm-branch SSD streaming; always false here */
@@ -23922,6 +23988,13 @@ static bool metal_graph_decode_cuda_selected_load(
         ds4_expert_profile_record(il, 0, selected_ids, prof_weights,
                                   il < DS4_N_HASH_LAYER);
     }
+    /* Expert-locality metrics: the router's raw picks, cache-independent. */
+    if (ok && ds4_profiler_locality_enabled()) {
+        ds4_profiler_locality_note(DS4_LOK_DECODE,
+                                   ds4_profiler_trace_current_token(),
+                                   1, il, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+                                   selected_ids);
+    }
 
     /* A support block's routed experts are not in the base-model bank: its
      * weights come from a different GGUF and the bank's size class is the base
@@ -24041,6 +24114,15 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_load(
                                       prof_weights,
                                       il < DS4_N_HASH_LAYER);
         }
+    }
+    /* Expert-locality metrics: batch rows of prompt prefill or speculative
+     * verify; support-model (draft) rows are labeled by the check below. */
+    if (ok && ds4_profiler_locality_enabled() && !g->support_block) {
+        ds4_profiler_locality_note(g->verify_suffix_active ? DS4_LOK_VERIFY
+                                                           : DS4_LOK_PREFILL,
+                                   g->batch_pos0, n_tokens, il,
+                                   DS4_N_EXPERT, DS4_N_EXPERT_USED,
+                                   selected_ids);
     }
     if (ok) {
         ds4_gpu_stream_expert_table table =
@@ -33338,6 +33420,10 @@ static bool metal_graph_encode_layer_ffn_batch(
          (!decode_items || (uint64_t)n_tokens + (uint32_t)decode_count > g->prefill_cap))) {
         return false;
     }
+    /* Locality metrics: label the batch router readback with this batch's
+     * start position; kind comes from the verify-suffix flag set by the
+     * speculative path. */
+    g->batch_pos0 = pos0;
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     const uint64_t mix_hc = 2ull * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
@@ -34201,7 +34287,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
 }
 
 /* Execute one Metal decode token and read back logits. */
-static bool metal_graph_eval_token_raw_swa(
+static bool metal_graph_eval_token_raw_swa_impl(
         ds4_gpu_graph *g,
         const ds4_model       *model,
         const ds4_weights     *weights,
@@ -34249,6 +34335,20 @@ static bool metal_graph_eval_token_raw_swa(
             fprintf(stderr, "ds4: Metal synchronize after graph eval failure also failed\n");
         }
     }
+    return ok;
+}
+
+static bool metal_graph_eval_token_raw_swa(
+        ds4_gpu_graph *g,
+        const ds4_model       *model,
+        const ds4_weights     *weights,
+        int                    token,
+        uint32_t               pos,
+        float                 *logits) {
+    /* One NVTX span per generated token for nsys; compiles away without it. */
+    ds4_nvtx_decode_push(token, pos);
+    bool ok = metal_graph_eval_token_raw_swa_impl(g, model, weights, token, pos, logits);
+    ds4_nvtx_decode_pop();
     return ok;
 }
 
@@ -34945,7 +35045,10 @@ typedef struct {
  * once, for the final committed state that normal sampling will continue from.
  * Keeping intermediate rows device-resident avoids turning verification into a
  * sequence of large CPU readbacks. */
-static bool metal_graph_eval_token_raw_swa_top(
+/* Execute one decode token and read back only the best token (or top-k).
+ * The NVTX wrapper below shares the per-token span treatment of the full
+ * logits path. */
+static bool metal_graph_eval_token_raw_swa_top_impl(
         ds4_gpu_graph *g,
         const ds4_model       *model,
         const ds4_weights     *weights,
@@ -35093,6 +35196,25 @@ static bool metal_graph_eval_token_raw_swa_top(
         }
     }
     (void)ds4_gpu_set_decode_fast_attention(old_fast_attention);
+    return ok;
+}
+
+static bool metal_graph_eval_token_raw_swa_top(
+        ds4_gpu_graph *g,
+        const ds4_model       *model,
+        const ds4_weights     *weights,
+        int                    token,
+        uint32_t               pos,
+        int                   *top_id,
+        float                 *logits,
+        bool                   allow_split_top1,
+        metal_graph_top2_result *top2,
+        bool                   force_fast_attention) {
+    ds4_nvtx_decode_push(token, pos);
+    bool ok = metal_graph_eval_token_raw_swa_top_impl(
+            g, model, weights, token, pos, top_id, logits,
+            allow_split_top1, top2, force_fast_attention);
+    ds4_nvtx_decode_pop();
     return ok;
 }
 
@@ -39756,6 +39878,9 @@ static bool metal_graph_verify_suffix_tops_impl(
     }
     const bool verify_profile = verify_profile_left > 0 && ok;
     if (verify_profile) verify_profile_left--;
+    /* Readbacks in this loop are verify rows: the batch router readback
+     * classifies its locality samples with this flag. */
+    g->verify_suffix_active = true;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (verify_profile) {
             ok = ds4_gpu_end_commands() != 0;
@@ -39796,6 +39921,7 @@ static bool metal_graph_verify_suffix_tops_impl(
         }
 #endif
     }
+    g->verify_suffix_active = false;
     g->tp_batch_rows = 0;
     if (ok && fuse_head) {
         ok = metal_graph_encode_output_head_batch(g,
@@ -43214,6 +43340,10 @@ struct ds4_engine {
     ds4_backend backend;
     ds4_support_kind support_kind;
     int dspark_exec_tier;
+    /* Session demand the DSpark install promises to keep free on its tier:
+     * KV + scratch + VRAM floor. Cache-tier bank sizing consumes it so a
+     * resident drafter cannot starve its own tier's allocations. */
+    uint64_t dspark_tier_reserve_bytes;
     uint32_t support_stages;
     int mtp_draft_tokens;
     float mtp_margin;
@@ -67492,7 +67622,8 @@ static void engine_print_layout(const ds4_engine *e) {
  * tier 0 (the dense weights leave no room for ~5.6 GiB of support weights),
  * so it claims the cache tier with the most free VRAM and the expert bank
  * takes what is left: the bank installs later and measures live free VRAM. */
-static int engine_install_dspark_support_cache(ds4_engine *e) {
+static int engine_install_dspark_support_cache(ds4_engine *e,
+                                               int         ctx_size) {
     if (e->support_kind != DS4_SUPPORT_DSPARK) return 0;
     if (!e->dspark) return 0;
     if (!e->mtp_model.map || e->mtp_model.n_tensors == 0) return 0;
@@ -67570,10 +67701,25 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
     }
     const uint64_t data_bytes = data_end - data_off;
 
-    /* VRAM this tier must keep for what session_create allocates later (graph
-     * scratch, capture buffers, cuBLAS workspace). Reserving it before the
-     * residency check keeps a resident drafter from starving its own tier. */
+    /* VRAM this tier must keep for what session_create allocates later. The
+     * 2 GiB covers graph scratch, capture buffers and the cuBLAS workspace.
+     * In streaming mode the session also lands KV rows and prefill scratch
+     * on every active tier (the cache tier has no model layers but does host
+     * its share of the cache), and a fixed guess starved 96k contexts:
+     * session_create OOMed tier 1 after the residency check had passed. Use
+     * the same plan the session will be built from. */
     uint64_t reserve = 2ull << 30;
+    if (ctx_size > 0) {
+        ds4_startup_memory_plan plan =
+            ds4_engine_startup_memory_plan(e, ctx_size, e->prefill_chunk);
+        reserve = ds4_add_sat_u64(reserve, plan.kv_bytes);
+        reserve = ds4_add_sat_u64(reserve, plan.mem.scratch_bytes);
+    }
+    /* Every later tensor alloc must keep the per-device VRAM floor free; the
+     * cache-tier bank sizing rounds down from whatever is left, so the floor
+     * itself has to sit in the reserve or a 24 MiB graph alloc lands on the
+     * last 100 MiB and OOMs the session. */
+    reserve = ds4_add_sat_u64(reserve, ds4_gpu_vram_headroom_bytes());
     {
         const char *renv = getenv("DS4_DSPARK_CACHE_RESERVE_GB");
         if (renv && renv[0]) {
@@ -67581,6 +67727,7 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
             if (gv >= 1 && gv <= 32) reserve = (uint64_t)gv << 30;
         }
     }
+    e->dspark_tier_reserve_bytes = reserve;
 
     /* Base-model buckets that must sit next to the support weights: the draft
      * block embeds tokens with the base embedding and its final logits are a
@@ -67982,7 +68129,8 @@ const int *ds4_test_engine_placement(const ds4_engine *e) {
 }
 #endif /* DS4_TEST_HOOKS */
 
-static int engine_install_dspark_support_cache(ds4_engine *e);
+static int engine_install_dspark_support_cache(ds4_engine *e,
+                                               int         ctx_size);
 static int engine_install_gpu_placement(ds4_engine *e);
 static int ds4_engine_open_internal(ds4_engine **out,
                                     const ds4_engine_options *opt,
@@ -68930,7 +69078,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 *out = NULL;
                 return 1;
             }
-            if (engine_install_dspark_support_cache(e) != 0) {
+            if (engine_install_dspark_support_cache(e, opt->context_size) != 0) {
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
@@ -68970,7 +69118,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
          * bank is sized: the bank installs at session_create and derives its
          * expert count from live free VRAM, so the draft block has to be
          * resident first. */
-        if (engine_install_dspark_support_cache(e) != 0) {
+        if (engine_install_dspark_support_cache(e, opt->context_size) != 0) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -69314,7 +69462,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
                      * statically should sit as close to VRAM-saturated as the
                      * allocator allows; the slab install refuses cleanly if the
                      * margin turns out too small. */
-                    const uint64_t reserve = 384ull << 20;
+                    /* On a DSpark-resident tier add the KV + scratch + floor
+                     * demand the residency check promised to hold free:
+                     * without it the bank fills the tier and the session
+                     * OOMs under the drafter. */
+                    const uint64_t reserve =
+                        (384ull << 20) +
+                        (cache_dev == e->dspark_exec_tier &&
+                                 e->support_kind == DS4_SUPPORT_DSPARK
+                            ? e->dspark_tier_reserve_bytes
+                            : 0);
                     ds4_gpu_device_cache_set_safety_mib(cache_dev, 96);
                     const ds4_layer_weights *l0 = &e->weights.layer[0];
                     const uint64_t g0 = l0->ffn_gate_exps
@@ -69324,21 +69481,31 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     const uint64_t d0 = l0->ffn_down_exps
                         ? l0->ffn_down_exps->bytes / DS4_N_EXPERT : 0;
                     const uint64_t per_expert = g0 + u0 + d0;
+                    /* The slab's grow path allocates existing + want and
+                     * copies before freeing, so its budget check reads
+                     * existing + want + safety against free VRAM: subtract
+                     * what earlier installs already parked on this tier
+                     * (relocated dense weights, staging bf16 banks), or the
+                     * bank counts free VRAM into fitting a bank plus a copy
+                     * of everything already here — and fails rc=5, losing
+                     * the tier instead of trimming it. */
+                    const uint64_t dev_cache_bytes =
+                        ds4_gpu_device_cache_bytes(cache_dev);
                     uint32_t count = 0;
-                    if (per_expert != 0 && free_b > reserve) {
-                        count = (uint32_t)((free_b - reserve) /
+                    if (per_expert != 0 &&
+                        free_b > reserve + dev_cache_bytes) {
+                        count = (uint32_t)((free_b - reserve - dev_cache_bytes) /
                                            ((uint64_t)DS4_N_LAYER * per_expert));
                         if (count > DS4_N_EXPERT) count = DS4_N_EXPERT;
-                        /* Round down to a step of 4 experts/layer. Free VRAM is
-                         * a live measurement on the cache device (often the
-                         * display GPU), so it drifts by ~100 MB between runs;
-                         * one expert/layer step is ~290 MB, which is narrow
-                         * enough for that drift to flip the count and silently
-                         * move a different expert set onto the second device.
-                         * Placement must not depend on the weather: a step of 4
-                         * (~1.2 GB) puts the boundary far from the jitter, at
-                         * the cost of a couple of expert slots per layer. */
-                        if (count >= 4u) count -= count % 4u;
+                        /* Round down to a step of 2 experts/layer. Free VRAM is
+                         * a live measurement on the cache device (here the
+                         * display 3060), so it drifts ~100 MB between runs;
+                         * one expert/layer step is ~290 MB, and a step-4 round
+                         * left a full GiB of the card idle. Step 2 (~580 MB)
+                         * still keeps the count stable across that jitter while
+                         * the display GPU's free band is reclaimable; the slab
+                         * install refuses cleanly if the margin goes short. */
+                        if (count >= 2u) count -= count % 2u;
                     }
                     /* Diagnostic: pin the tier quota so a sweep can separate
                      * compute balance from free-VRAM drift on the display GPU.
@@ -69357,8 +69524,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     }
                     if (count == 0) {
                         fprintf(stderr, "ds4: cache-tier expert install: no room "
-                                "(free %.2f GiB, per-expert %.2f MiB)\n",
+                                "(free %.2f GiB, dev-cache %.2f GiB, "
+                                "per-expert %.2f MiB)\n",
                                 (double)free_b / 1073741824.0,
+                                (double)dev_cache_bytes / 1073741824.0,
                                 (double)per_expert / 1048576.0);
                     } else {
                         /* Frequency-ranked residency: install each layer's
@@ -69375,13 +69544,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         const uint16_t (*hotlist)[2] = NULL;
                         const uint32_t hotlist_count =
                             engine_expert_hotlist(&hotlist);
-                        /* The cache tier is ~4x slower than the primary. Do not
-                         * give it the hottest experts: the hot set is selected
-                         * disproportionately often and would make the slow card
-                         * the decode bottleneck. Take every Nth hotlist entry
-                         * instead, so the primary keeps the hottest band and the
-                         * cache tier still owns (and computes) a useful spread. */
-                        uint32_t tier_stride = 4;
+                        /* The tier bank computes its owned experts in place,
+                         * in parallel with the primary's streaming stage, so
+                         * wider coverage is nearly free for decode: the
+                         * primary's PCIe feed shrinks by exactly the banked
+                         * hits. Measured at 96k (3080 Ti + 3060, stride 4 ->
+                         * 2): decode +6% (12.9 -> 13.6 t/s), prefill -6%
+                         * (18.7 -> 17.5, the join sometimes waits on the slow
+                         * card). Decode wants the widest band the tier holds,
+                         * so the default keeps every 2nd hotlist entry. */
+                        uint32_t tier_stride = 2;
                         const char *stride_env =
                             getenv("DS4_CUDA_CACHE_TIER_STRIDE");
                         if (stride_env && stride_env[0]) {
@@ -69391,8 +69563,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         uint32_t tier_seen[DS4_MAX_LAYER] = {0};
                         if (count != 0) {
                             fprintf(stderr,
-                                    "ds4: cache tier owner stride %u "
-                                    "(primary keeps the hottest band)\n",
+                                    "ds4: cache tier hotlist stride %u\n",
                                     tier_stride);
                         }
                         /* Per-layer ordered resident expert list (hotness). */
