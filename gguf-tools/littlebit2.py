@@ -162,6 +162,14 @@ def factorize(W, target_bpp=0.55, itq_iters=50, two_paths=True, seed=0):
         stored_bits += (Ub.size + Vb.size) + \
             16 * (Ub.shape[0] + Vb.shape[0] + rank)
         W_hat = (Ub * h_vec) @ ((l_vec * Vb) * g_vec).T
+        # Optimal global projection of the remaining residual onto this path
+        # (the rank-1 scale fit underestimates real matrices, which made the
+        # next path overshoot and the residual grow; folding beta into l makes
+        # each path monotone-optimal).
+        beta = float(np.sum(residual * W_hat) / max(np.sum(W_hat * W_hat), 1e-30))
+        l_vec = l_vec * beta
+        out[f"l{path}"] = l_vec.astype(np.float16).ravel()
+        W_hat = (Ub * h_vec) @ ((l_vec * Vb) * g_vec).T
         residual = residual - W_hat
     out["bpp"] = stored_bits / n
     out["recon_rel_error"] = float(np.linalg.norm(residual) /

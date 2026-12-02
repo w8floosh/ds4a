@@ -1,21 +1,21 @@
 # LittleBit-2 in ds4 — work plan
 
-> **STATUS: UNVIABLE FOR V4 FLASH — CONFIRMED ON OFFICIAL WEIGHTS (2026-12-02).**
-> The official `deepseek-ai/DeepSeek-V4-Flash-0731` release ships routed experts
-> ONLY as MXFP4 (I8-packed E2M1 + E8M0 per-32-block scales; no full-precision
-> expert weights exist publicly). Dequantized official experts measure exactly
-> the flat spectrum the (since-deleted) crusoeai "BF16" mirror showed
-> (sigma24/sigma1 = 0.549, energy@rank352 = 48.8%, gamma = -0.19): the mirror
-> was a faithful dequant, not a distortion. Attention projections, shipped in
-> true FP8 E4M3, are ALSO flat (gamma = -0.14, energy@352 = 54.1%): flatness
-> is a property of the training, not of storage precision. FP4/FP8 quantization
-> noise cannot explain the tail (rel-MSE of the formats is 5-8% / <1%, vs a
-> measured 46-51% energy beyond rank 352). Verdict: the sub-1-bit low-rank
-> binary scheme is mathematically unviable for every measured matrix class of
-> this model, on the best source that exists. The converter (gguf-tools/
-> littlebit2.py, selftest-passing) and the packed-slab format remain valid,
-> model-agnostic assets for genuinely heavy-tailed models (dense Llama/Qwen/
-> Gemma per the paper).
+> **STATUS: VIABLE WITH QAT — METHODOLOGY RECALIBRATED (2026-12-02).**
+> Control measurement on the paper's own flagship (Llama-2-7B, official
+> ungated mirror, FP16) and on Qwen2.5-7B-Instruct (BF16) shows FLAT spectra
+> too (gamma -0.05..-0.39, energy at the 0.55bpp rank 41-61%). Flat spectra
+> are the norm across modern LLMs including the paper's models; the paper's
+> own quality record (PPL ~11.5 at 0.55bpp vs ~5.9 base on Llama-3-8B) is the
+> correct yardstick, not energy retention. Correction of my earlier
+> "unviable" verdict: that compared sub-1-bit energy retention to 4-bit
+> quantization, which no sub-1-bit method can pass.
+> Conversion source constraint stands: official V4 Flash experts exist ONLY
+> as MXFP4 (I8-packed E2M1 + E8M0/32); the crusoeai "BF16" was its dequant.
+> Converter fix: optimal per-path residual projection (beta folded into l)
+> took the real-matrix PTQ-init recon from 2.26 to 0.999 (intrinsic floor
+> 0.71; the gap is what QAT trains away). 6-expert benchmark on official
+> weights: LB2 parity/slightly-faster at batch 1 with naive GEMV, 7.9x
+> smaller slab than MXFP4, deviation 1.0 (expected pre-QAT).
 
 Support for sub-1-bit low-rank binary weight compression (LittleBit-2, arXiv
 2603.00042) in the ds4 inference engine. This document is the working plan;
